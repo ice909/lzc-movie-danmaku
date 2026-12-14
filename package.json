@@ -1,0 +1,14 @@
+{
+  "name": "lzc-movie-plugin-danmaku",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/build.mjs && node --test",
+    "pack": "node scripts/build.mjs && python3 scripts/pack.py"
+  },
+  "devDependencies": {
+    "@lzc-movie/plugin-sdk": "file:../lzc-movie/packages/plugin-sdk"
+  }
+}

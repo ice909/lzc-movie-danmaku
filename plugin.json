@@ -1,124 +1,130 @@
 {
+  "apiVersion": "2.0",
   "id": "danmaku",
   "name": "弹幕",
-  "version": "1.3.1",
-  "description": "多协议弹幕匹配、智能平台探测、防过期容灾、存储空间管理与诊断插件，适配 danmu_api、misaka_danmu_server、弹弹play v2、DPlayer v3、DMKU 及自定义模板网关。",
+  "version": "2.0.0",
+  "minAppVersion": "1.0.8",
   "author": "LazyCat",
-  "main": "index.js",
-  "capabilities": [],
-  "ui": {
-    "entry": "ui.mjs",
-    "style": "style.css",
-    "sidebar": [
+  "description": "播放时实时匹配并拉取弹幕，支持 danmu_api、misaka_danmu_server、弹弹play v2、DPlayer、DMKU 及自定义 URL 模板，免入库开箱即用。",
+  "runtime": {
+    "backend": "dist/backend.js"
+  },
+  "permissions": [
+    "network",
+    "network:private",
+    "storage",
+    "media:read"
+  ],
+  "contributes": {
+    "serve": [
       {
-        "id": "library",
+        "route": "comments",
+        "auth": "signed",
+        "cache": {
+          "scope": "user",
+          "ttlSec": 21600
+        }
+      }
+    ],
+    "playbackTracks": [
+      {
+        "kind": "danmaku",
         "label": "弹幕",
-        "icon": "media-subtitle"
+        "route": "comments",
+        "targets": [
+          "Movie",
+          "Episode",
+          "Video"
+        ],
+        "format": "dandanplay"
       }
     ]
   },
-  "permissions": {
-    "network": ["{setting:serviceUrl}"],
-    "allowPrivateNetwork": true
-  },
   "settings": [
+    {
+      "key": "serviceUrl",
+      "label": "主弹幕服务地址 / URL 模板",
+      "type": "string",
+      "default": "https://danmaku.axy.asia/lazycat",
+      "required": true,
+      "placeholder": "https://danmu.example.com/token",
+      "description": "支持带路径 Token 的服务根地址、DPlayer / DMKU 地址，或含 {title} {tmdbId} {season} {episode} 的自定义 URL 模板"
+    },
+    {
+      "key": "fallbackServiceUrl",
+      "label": "备用弹幕源地址（可选）",
+      "type": "string",
+      "default": "",
+      "placeholder": "主源超时或无结果时自动切换",
+      "description": "可选备用 v2 兼容服务地址，主源请求失败或未命中时自动降级"
+    },
     {
       "key": "apiMode",
       "label": "接口协议类型",
       "type": "select",
       "default": "auto",
       "options": [
-        { "label": "智能自适应（danmu_api / misaka / 弹弹play v2 / 模板）", "value": "auto" },
-        { "label": "弹弹play OpenAPI v2 兼容服务", "value": "dandan_v2" },
-        { "label": "DPlayer v3 / ArtPlayer 弹幕库", "value": "dplayer" },
-        { "label": "DMKU / 影视站 (?ac=dm) 接口", "value": "dmku" },
-        { "label": "自定义 URL 模板网关（JSON / B站 XML / NDJSON）", "value": "template" }
-      ]
-    },
-    {
-      "key": "serviceUrl",
-      "label": "主弹幕服务地址 / URL 模板",
-      "type": "string",
-      "default": "",
-      "required": true,
-      "placeholder": "https://danmu.example.com/token",
-      "description": "支持带路径 Token 的服务根地址、DPlayer 地址，或含 {title} {tmdbId} {season} {episode} 的 URL 模板"
-    },
-    {
-      "key": "commentResolveMode",
-      "label": "弹幕寻址模式",
-      "type": "select",
-      "default": "auto",
-      "options": [
-        { "label": "智能防过期（有源站视频 URL 时走 extcomment 永久地址，防 ID 过期 404）", "value": "auto" },
-        { "label": "标准剧集 ID（/api/v2/comment/:episodeId）", "value": "episode_id" },
-        { "label": "优先源站 URL 解析（/api/v2/extcomment?url=...）", "value": "ext_url" }
+        {
+          "label": "自动识别（推荐）",
+          "value": "auto"
+        },
+        {
+          "label": "弹弹play OpenAPI v2（danmu_api / misaka）",
+          "value": "dandan_v2"
+        },
+        {
+          "label": "DPlayer v3 弹幕库",
+          "value": "dplayer"
+        },
+        {
+          "label": "DMKU (?ac=dm) 接口",
+          "value": "dmku"
+        },
+        {
+          "label": "自定义 URL 模板",
+          "value": "template"
+        }
       ]
     },
     {
       "key": "apiToken",
-      "label": "API Token / 密钥（可选）",
+      "label": "API Token（可选）",
       "type": "password",
+      "secret": true,
       "default": "",
-      "placeholder": "Bearer Token 或访问密钥（无则留空）"
-    },
-    {
-      "key": "matchTiming",
-      "label": "自动匹配时机",
-      "type": "select",
-      "default": "on_play",
-      "options": [
-        { "label": "仅在播放时按需匹配（防后台消耗限流配额，推荐）", "value": "on_play" },
-        { "label": "新影片自动后台匹配 + 播放兜底", "value": "background" },
-        { "label": "默认不开启自动匹配（仅手动关联）", "value": "manual" },
-        { "label": "全库定时巡检预匹配 + 播放兜底", "value": "patrol" }
-      ]
-    },
-    {
-      "key": "autoMatchScope",
-      "label": "自动匹配影片范围",
-      "type": "select",
-      "default": "all",
-      "options": [
-        { "label": "全部影片（电影 + 剧集）", "value": "all" },
-        { "label": "仅剧集与番剧（电影不自动匹配弹幕）", "value": "series_only" },
-        { "label": "仅电影", "value": "movie_only" }
-      ]
-    },
-    {
-      "key": "playWaitPolicy",
-      "label": "播放时匹配策略",
-      "type": "select",
-      "default": "wait_4s",
-      "options": [
-        { "label": "尽量首播加载（最多等待 4 秒，超时转后台匹配）", "value": "wait_4s" },
-        { "label": "快速尝试（最多等待 1.5 秒，超时转后台匹配）", "value": "wait_1500ms" },
-        { "label": "零等待起播，后台匹配结果供下次打开播放使用", "value": "during_play" }
-      ]
+      "placeholder": "访问密钥（无则留空）",
+      "description": "发往上游弹幕服务时作为 Authorization Bearer / X-Api-Key 鉴权头"
     },
     {
       "key": "preferredPlatform",
-      "label": "首选弹幕平台标识",
-      "type": "string",
-      "default": "auto",
-      "placeholder": "auto（推荐在侧边栏「弹幕 -> 弹幕设置」中智能探测选择）",
-      "description": "填 auto 按服务端源顺序与匹配质量智能择优；可在「弹幕 -> 弹幕设置 -> 选源与过滤」中动态探测当前服务端真实启用的平台列表。"
-    },
-    {
-      "key": "withRelated",
-      "label": "合并第三方关联弹幕（withRelated）",
-      "type": "boolean",
-      "default": false
-    },
-    {
-      "key": "chConvert",
-      "label": "繁简转换",
+      "label": "优先弹幕平台",
       "type": "select",
-      "default": "0",
+      "default": "auto",
       "options": [
-        { "label": "不转换（响应最快）", "value": "0" },
-        { "label": "转为简体", "value": "1" },
-        { "label": "转为繁体", "value": "2" }
+        {
+          "label": "自动选择（综合评分）",
+          "value": "auto"
+        },
+        {
+          "label": "哔哩哔哩 (Bilibili)",
+          "value": "bilibili"
+        },
+        {
+          "label": "腾讯视频",
+          "value": "tencent"
+        },
+        {
+          "label": "爱奇艺",
+          "value": "iqiyi"
+        },
+        {
+          "label": "优酷",
+          "value": "youku"
+        },
+        {
+          "label": "芒果TV",
+          "value": "mgtv"
+        }
       ]
     }
   ]

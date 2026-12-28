@@ -15,6 +15,7 @@ if (typeof module.registerHooks === "function") {
       "export const computed = (fn) => ({ get value() { return fn(); } });",
       "export const watch = () => () => {};",
       "export const onMounted = () => {};",
+      "export const onBeforeUnmount = () => {};",
     ].join("\n")
   )
   module.registerHooks({

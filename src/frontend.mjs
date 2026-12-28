@@ -1,4 +1,4 @@
-import { computed, defineComponent, h, onMounted, reactive, ref, watch } from "vue"
+import { computed, defineComponent, h, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue"
 import { formatPlatformLabel } from "./match.mjs"
 
 export const TRANSLATIONS = {
@@ -1050,7 +1050,7 @@ export function register(ctx) {
     return fallback || formatPlatformLabel("other", lang())
   }
 
-  const { PosterCard } = ctx.ui.components
+  const { PosterCard, Button, EmptyState, Loading } = ctx.ui.components
   const BindDialog = createDanmakuBindDialog(ctx)
 
   const bindingsState = ref({
@@ -1139,176 +1139,367 @@ export function register(ctx) {
     }
   }
 
-  const MediaCardItem = defineComponent({
-    name: "DanmakuMediaCardItem",
+  async function loadPageData({ keyword, page, pageSize, typeFilter, statusFilter }) {
+    if (statusFilter === "manual") {
+      const snap = page === 1 || !bindingsState.value.loaded ? await refreshBindingsSnapshot() : bindingsState.value
+      const idOrder = new Map()
+      for (const entry of snap.items) {
+        const targetId = entry.scopeType === "movie" ? entry.mediaId : entry.seriesId || entry.mediaId
+        if (!(targetId > 0)) continue
+        const prev = idOrder.get(targetId) || 0
+        idOrder.set(targetId, Math.max(prev, Number(entry.updatedAt) || 0))
+      }
+
+      const sortedIds = [...idOrder.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([id]) => id)
+
+      const loadedItems = (
+        await Promise.all(
+          sortedIds.map(async (id) => {
+            try {
+              return await ctx.media.getMedia(id)
+            } catch {
+              return null
+            }
+          })
+        )
+      ).filter(Boolean)
+
+      const kw = String(keyword || "").trim().toLowerCase()
+      const filtered = loadedItems.filter((item) => {
+        if (typeFilter === "Movie" && item.itemType !== "Movie") return false
+        if (typeFilter === "Series" && item.itemType !== "Series") return false
+        if (kw) {
+          const hay = `${item.title || ""} ${item.originalTitle || ""}`.toLowerCase()
+          if (!hay.includes(kw)) return false
+        }
+        return true
+      })
+
+      const start = (page - 1) * pageSize
+      const slice = filtered.slice(start, start + pageSize)
+      return {
+        items: slice,
+        total: filtered.length,
+        hasMore: start + slice.length < filtered.length,
+      }
+    }
+
+    const queryKey = JSON.stringify({ keyword: keyword || "", typeFilter })
+    if (page <= 1) {
+      cursorCache.set(queryKey, { pages: new Map() })
+      await refreshBindingsSnapshot()
+    }
+    const state = cursorCache.get(queryKey) || { pages: new Map() }
+    const prevCursor = page > 1 ? state.pages.get(page - 1) : null
+    if (page > 1 && (!prevCursor || !prevCursor.nextCursor)) {
+      return { items: [], hasMore: false }
+    }
+
+    const itemTypes = typeFilter === "Movie" ? ["Movie"] : typeFilter === "Series" ? ["Series"] : ["Movie", "Series"]
+    const resp = await ctx.media.listMedia({
+      itemTypes,
+      keyword: String(keyword || "").trim() || undefined,
+      afterId: prevCursor?.nextCursor || undefined,
+      maxId: prevCursor?.maxId || undefined,
+      limit: pageSize,
+    })
+
+    state.pages.set(page, {
+      nextCursor: resp?.nextCursor || null,
+      maxId: resp?.maxId || 0,
+    })
+    cursorCache.set(queryKey, state)
+
+    return {
+      items: Array.isArray(resp?.items) ? resp.items : [],
+      hasMore: Boolean(resp?.hasMore && resp?.nextCursor),
+    }
+  }
+
+  const DanmakuSourcesPage = defineComponent({
+    name: "DanmakuSourcesPage",
     props: {
-      item: { type: Object, required: true },
-      refresh: { type: Function, default: null },
+      isMobile: { type: Boolean, default: false },
     },
     setup(props) {
-      function openBindDialog() {
+      const PAGE_SIZE = 30
+      const keyword = ref("")
+      const typeFilter = ref("all")
+      const statusFilter = ref("all")
+
+      const items = ref([])
+      const loading = ref(false)
+      const loadingMore = ref(false)
+      const errorText = ref("")
+      const hasMore = ref(false)
+      const sentinelRef = ref(null)
+
+      let nextPage = 1
+      let reqSeq = 0
+      let searchTimer = null
+      let observer = null
+
+      const manualCount = computed(() => {
+        const ids = new Set()
+        for (const entry of bindingsState.value.items) {
+          const targetId = entry.scopeType === "movie" ? entry.mediaId : entry.seriesId || entry.mediaId
+          if (targetId > 0) ids.add(targetId)
+        }
+        return ids.size
+      })
+
+      async function fetchList(append = false) {
+        const seq = ++reqSeq
+        if (append) {
+          if (loading.value || loadingMore.value || !hasMore.value) return
+          loadingMore.value = true
+        } else {
+          nextPage = 1
+          loading.value = true
+          errorText.value = ""
+        }
+        try {
+          const res = await loadPageData({
+            keyword: keyword.value,
+            page: nextPage,
+            pageSize: PAGE_SIZE,
+            typeFilter: typeFilter.value,
+            statusFilter: statusFilter.value,
+          })
+          if (seq !== reqSeq) return
+          const incoming = Array.isArray(res?.items) ? res.items : []
+          items.value = append ? [...items.value, ...incoming] : incoming
+          hasMore.value = Boolean(res?.hasMore)
+          nextPage += 1
+        } catch (err) {
+          if (seq !== reqSeq) return
+          errorText.value = String(err?.message || err)
+          if (!append) items.value = []
+        } finally {
+          if (seq === reqSeq) {
+            loading.value = false
+            loadingMore.value = false
+          }
+        }
+      }
+
+      function onKeywordInput(e) {
+        keyword.value = e.target.value
+        if (searchTimer) clearTimeout(searchTimer)
+        searchTimer = setTimeout(() => {
+          searchTimer = null
+          void fetchList(false)
+        }, 260)
+      }
+
+      function clearKeyword() {
+        keyword.value = ""
+        if (searchTimer) {
+          clearTimeout(searchTimer)
+          searchTimer = null
+        }
+        void fetchList(false)
+      }
+
+      function selectType(val) {
+        if (typeFilter.value === val) return
+        typeFilter.value = val
+        void fetchList(false)
+      }
+
+      function selectStatus(val) {
+        if (statusFilter.value === val) return
+        statusFilter.value = val
+        void fetchList(false)
+      }
+
+      function openBindDialog(media) {
         ctx.ui.openDialog({
-          title: t("dialog.title", { title: props.item.title || "" }),
+          title: t("dialog.title", { title: media.title || "" }),
           component: BindDialog,
           props: {
-            media: props.item,
+            media,
             onChanged: async () => {
               await refreshBindingsSnapshot()
-              props.refresh?.()
+              if (statusFilter.value === "manual") {
+                await fetchList(false)
+              }
             },
           },
         })
       }
 
-      return () => {
-        const media = props.item
-        const isSeries = String(media.itemType) === "Series"
-        const info = summarizeMediaCardBinding(media)
-        const year = Number(media.productionYear) || (String(media.releaseDate || "").slice(0, 4) || "")
-        const subtitle = [year, info.detail].filter(Boolean).join(" · ")
-        const badge = info.disabled
-          ? t("page.card.disabledShort")
-          : isSeries
-            ? t("page.card.series")
-            : t("page.card.movie")
+      function setupObserver() {
+        if (observer) {
+          observer.disconnect()
+          observer = null
+        }
+        if (typeof IntersectionObserver === "undefined" || !sentinelRef.value) return
+        observer = new IntersectionObserver(
+          (entries) => {
+            if (entries.some((e) => e.isIntersecting) && hasMore.value && !loading.value && !loadingMore.value) {
+              void fetchList(true)
+            }
+          },
+          { rootMargin: "240px" }
+        )
+        observer.observe(sentinelRef.value)
+      }
 
-        return h(PosterCard, {
-          title: media.title || "",
-          subtitle,
-          poster: media.poster || "",
-          badge,
-          done: info.manual,
-          doneText: info.doneText,
-          onClick: openBindDialog,
-        })
+      watch(sentinelRef, () => {
+        setupObserver()
+      })
+
+      onMounted(() => {
+        void fetchList(false)
+      })
+
+      onBeforeUnmount(() => {
+        if (searchTimer) clearTimeout(searchTimer)
+        if (observer) observer.disconnect()
+      })
+
+      return () => {
+        const typeOptions = [
+          { value: "all", label: t("page.filter.typeAll") },
+          { value: "Movie", label: t("page.filter.typeMovie") },
+          { value: "Series", label: t("page.filter.typeSeries") },
+        ]
+        const statusOptions = [
+          { value: "all", label: t("page.filter.statusAll") },
+          { value: "manual", label: t("page.filter.statusManual"), count: manualCount.value },
+        ]
+
+        const toolbar = h("div", { class: "dm-toolbar" }, [
+          h("div", { class: "dm-toolbar-search" }, [
+            h("input", {
+              class: "dm-toolbar-input",
+              type: "text",
+              inputmode: "search",
+              value: keyword.value,
+              placeholder: t("page.searchPlaceholder"),
+              onInput: onKeywordInput,
+            }),
+            keyword.value
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "dm-toolbar-clear",
+                    "aria-label": "clear",
+                    onClick: clearKeyword,
+                  },
+                  "×"
+                )
+              : null,
+          ]),
+          h(
+            "div",
+            { class: "dm-segmented" },
+            typeOptions.map((opt) =>
+              h(
+                "button",
+                {
+                  key: opt.value,
+                  type: "button",
+                  class: ["dm-seg-btn", typeFilter.value === opt.value && "dm-seg-btn-active"],
+                  onClick: () => selectType(opt.value),
+                },
+                opt.label
+              )
+            )
+          ),
+          h(
+            "div",
+            { class: "dm-segmented" },
+            statusOptions.map((opt) =>
+              h(
+                "button",
+                {
+                  key: opt.value,
+                  type: "button",
+                  class: ["dm-seg-btn", statusFilter.value === opt.value && "dm-seg-btn-active"],
+                  onClick: () => selectStatus(opt.value),
+                },
+                [
+                  h("span", opt.label),
+                  opt.count > 0 ? h("span", { class: "dm-seg-count" }, String(opt.count)) : null,
+                ]
+              )
+            )
+          ),
+        ])
+
+        let content = null
+        if (loading.value && !items.value.length) {
+          content = h("div", { class: "dm-center-state" }, [h(Loading, { width: 24, height: 24 })])
+        } else if (errorText.value && !items.value.length) {
+          content = h("div", { class: "dm-center-state" }, [
+            h("span", errorText.value),
+            h(Button, { size: "small", onClick: () => void fetchList(false) }, () => t("dialog.searchBtn")),
+          ])
+        } else if (!items.value.length) {
+          content = EmptyState
+            ? h(EmptyState, {
+                title: statusFilter.value === "manual" ? t("page.emptyManual") : t("page.empty"),
+              })
+            : h("div", { class: "dm-center-state" }, statusFilter.value === "manual" ? t("page.emptyManual") : t("page.empty"))
+        } else {
+          content = h("div", { class: "dm-poster-grid" }, items.value.map((media) => {
+            const isSeries = String(media.itemType) === "Series"
+            const info = summarizeMediaCardBinding(media)
+            const year = Number(media.productionYear) || (String(media.releaseDate || "").slice(0, 4) || "")
+            const subtitle = [year, info.detail].filter(Boolean).join(" · ")
+            const badge = info.disabled
+              ? t("page.card.disabledShort")
+              : isSeries
+                ? t("page.card.series")
+                : t("page.card.movie")
+
+            return h("div", { key: media.id, class: "dm-grid-cell" }, [
+              h(PosterCard, {
+                title: media.title || "",
+                subtitle,
+                poster: media.poster || "",
+                badge,
+                done: info.manual,
+                doneText: info.doneText,
+                onClick: () => openBindDialog(media),
+              }),
+            ])
+          }))
+        }
+
+        const footer =
+          items.value.length && (hasMore.value || loadingMore.value)
+            ? h("div", { class: "dm-footer-loader" }, [
+                loadingMore.value
+                  ? h(Loading, { width: 20, height: 20 })
+                  : h("div", { ref: sentinelRef, class: "dm-sentinel", "aria-hidden": "true" }),
+              ])
+            : null
+
+        return h("div", { class: ["dm-page", props.isMobile && "dm-page-mobile"] }, [toolbar, content, footer])
       }
     },
   })
 
-  async function loadManualOnlyPage({ keyword, page, pageSize, typeFilter }) {
-    const snap = page === 1 || !bindingsState.value.loaded ? await refreshBindingsSnapshot() : bindingsState.value
-    const idOrder = new Map()
-    for (const entry of snap.items) {
-      const targetId = entry.scopeType === "movie" ? entry.mediaId : entry.seriesId || entry.mediaId
-      if (!(targetId > 0)) continue
-      const prev = idOrder.get(targetId) || 0
-      idOrder.set(targetId, Math.max(prev, Number(entry.updatedAt) || 0))
-    }
-
-    const sortedIds = [...idOrder.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .map(([id]) => id)
-
-    const loadedItems = (
-      await Promise.all(
-        sortedIds.map(async (id) => {
-          try {
-            return await ctx.media.getMedia(id)
-          } catch {
-            return null
-          }
-        })
-      )
-    ).filter(Boolean)
-
-    const kw = String(keyword || "").trim().toLowerCase()
-    const filtered = loadedItems.filter((item) => {
-      if (typeFilter === "Movie" && item.itemType !== "Movie") return false
-      if (typeFilter === "Series" && item.itemType !== "Series") return false
-      if (kw) {
-        const hay = `${item.title || ""} ${item.originalTitle || ""}`.toLowerCase()
-        if (!hay.includes(kw)) return false
-      }
-      return true
-    })
-
-    const start = (page - 1) * pageSize
-    const slice = filtered.slice(start, start + pageSize)
-    return {
-      items: slice,
-      total: filtered.length,
-      hasMore: start + slice.length < filtered.length,
-      notice: t("page.notice"),
-    }
-  }
+  DanmakuSourcesPage._loadPageData = loadPageData
 
   return {
     page: {
       label: t("page.label"),
       title: t("page.title"),
       icon: "movie",
-      layout: "poster-grid",
-      searchable: true,
-      searchPlaceholder: t("page.searchPlaceholder"),
-      pageSize: 30,
-      filters: [
-        {
-          key: "type",
-          label: t("page.filter.type"),
-          options: [
-            { value: "all", label: t("page.filter.typeAll") },
-            { value: "Movie", label: t("page.filter.typeMovie") },
-            { value: "Series", label: t("page.filter.typeSeries") },
-          ],
-        },
-        {
-          key: "status",
-          label: t("page.filter.status"),
-          options: [
-            { value: "all", label: t("page.filter.statusAll") },
-            { value: "manual", label: t("page.filter.statusManual") },
-          ],
-        },
-      ],
       toolbarActions: [
         {
           label: t("page.openSettings"),
           onClick: () => ctx.navigation?.openPluginSettings?.(),
         },
       ],
-      itemKey: (item) => item.id,
-      itemComponent: MediaCardItem,
-      emptyText: t("page.empty"),
-      async load({ keyword, page, pageSize, filters }) {
-        const typeFilter = filters?.type || "all"
-        const statusFilter = filters?.status || "all"
-
-        if (statusFilter === "manual") {
-          return loadManualOnlyPage({ keyword, page, pageSize, typeFilter })
-        }
-
-        const queryKey = JSON.stringify({ keyword: keyword || "", typeFilter })
-        if (page <= 1) {
-          cursorCache.set(queryKey, { pages: new Map() })
-          await refreshBindingsSnapshot()
-        }
-        const state = cursorCache.get(queryKey) || { pages: new Map() }
-        const prevCursor = page > 1 ? state.pages.get(page - 1) : null
-        if (page > 1 && (!prevCursor || !prevCursor.nextCursor)) {
-          return { items: [], hasMore: false, notice: t("page.notice") }
-        }
-
-        const itemTypes = typeFilter === "Movie" ? ["Movie"] : typeFilter === "Series" ? ["Series"] : ["Movie", "Series"]
-        const resp = await ctx.media.listMedia({
-          itemTypes,
-          keyword: String(keyword || "").trim() || undefined,
-          afterId: prevCursor?.nextCursor || undefined,
-          maxId: prevCursor?.maxId || undefined,
-          limit: pageSize,
-        })
-
-        state.pages.set(page, {
-          nextCursor: resp?.nextCursor || null,
-          maxId: resp?.maxId || 0,
-        })
-        cursorCache.set(queryKey, state)
-
-        return {
-          items: Array.isArray(resp?.items) ? resp.items : [],
-          hasMore: Boolean(resp?.hasMore && resp?.nextCursor),
-          notice: t("page.notice"),
-        }
-      },
+      component: DanmakuSourcesPage,
     },
   }
 }

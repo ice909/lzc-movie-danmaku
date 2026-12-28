@@ -26,6 +26,7 @@ if (typeof module.registerHooks === "function") {
       "export const computed = (fn) => ({ get value() { return fn(); } });",
       "export const watch = () => () => {};",
       "export const onMounted = () => {};",
+      "export const onBeforeUnmount = () => {};",
     ].join("\n")
   )
   module.registerHooks({
@@ -1030,10 +1031,12 @@ test("frontend entry registers complete zh/en translations and exposes danmaku m
   })
 
   assert.ok(fullRegistration.page)
-  assert.equal(fullRegistration.page.layout, "poster-grid")
-  const allPage = await fullRegistration.page.load({ keyword: "", page: 1, pageSize: 30, filters: { type: "all", status: "all" } })
+  assert.ok(fullRegistration.page.component)
+  const loadPageData = fullRegistration.page.component._loadPageData
+  assert.equal(typeof loadPageData, "function")
+  const allPage = await loadPageData({ keyword: "", page: 1, pageSize: 30, typeFilter: "all", statusFilter: "all" })
   assert.equal(allPage.items.length, 1)
-  const manualPage = await fullRegistration.page.load({ keyword: "", page: 1, pageSize: 30, filters: { type: "all", status: "manual" } })
+  const manualPage = await loadPageData({ keyword: "", page: 1, pageSize: 30, typeFilter: "all", statusFilter: "manual" })
   assert.equal(manualPage.items.length, 1)
   assert.equal(manualPage.items[0].id, 1)
 

@@ -977,6 +977,10 @@ test("frontend entry registers complete zh/en translations and exposes danmaku m
   for (const [key, value] of Object.entries(registeredBundles.en)) {
     assert.equal(typeof value, "string", `en[${key}] must be string`)
     assert.ok(value.trim().length > 0, `en[${key}] must be non-empty`)
+    assert.ok(!/(?<!\{)\{[a-zA-Z0-9_]+\}(?!\})/.test(value), `en[${key}] must use i18next {{var}} placeholders: ${value}`)
+  }
+  for (const [key, value] of Object.entries(registeredBundles.zh)) {
+    assert.ok(!/(?<!\{)\{[a-zA-Z0-9_]+\}(?!\})/.test(value), `zh[${key}] must use i18next {{var}} placeholders: ${value}`)
   }
   assert.equal(manifest.settings?.length, 1)
   assert.equal(manifest.settings?.[0]?.key, "serviceUrl")

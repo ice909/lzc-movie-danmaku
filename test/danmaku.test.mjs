@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
+import module from "node:module"
 import path from "node:path"
 import test from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -7,12 +8,33 @@ import vm from "node:vm"
 import {
   cleanFileNameTitle,
   detectEffectiveApiMode,
+  formatPlatformLabel,
   interpolateTemplateUrl,
   normalizeCommentsPayload,
   parseVideoFileHints,
   pickEpisode,
   rankAnimeCandidates,
 } from "../src/match.mjs"
+
+if (typeof module.registerHooks === "function") {
+  const vueStubUrl = "data:text/javascript," + encodeURIComponent(
+    [
+      "export const defineComponent = (opts) => opts;",
+      "export const h = (type, props, children) => ({ type, props, children });",
+      "export const ref = (value) => ({ value });",
+      "export const reactive = (obj) => obj;",
+      "export const computed = (fn) => ({ get value() { return fn(); } });",
+      "export const watch = () => () => {};",
+      "export const onMounted = () => {};",
+    ].join("\n")
+  )
+  module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "vue") return { url: vueStubUrl, shortCircuit: true }
+      return nextResolve(specifier, context)
+    },
+  })
+}
 
 function hashString(str) {
   let h = 5381
@@ -62,6 +84,16 @@ function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetc
       delete(key) {
         kv.delete(key)
       },
+      list(opts = {}) {
+        const prefix = String(opts?.prefix || "")
+        const items = []
+        for (const [key, value] of kv.entries()) {
+          if (!prefix || key.startsWith(prefix)) {
+            items.push({ key, value, updatedAt: Number(value?.updatedAt) || Date.now() })
+          }
+        }
+        return { items, nextCursor: null }
+      },
     },
     cache: {
       get(key) {
@@ -81,6 +113,10 @@ function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetc
     ext: {
       media: {
         get: (id) => mediaById.get(Number(id)) || null,
+        children: (parentId) => {
+          const items = mediaItems.filter((it) => Number(it.parentId) === Number(parentId))
+          return { items, nextCursor: null, hasMore: false }
+        },
       },
     },
   }
@@ -95,6 +131,11 @@ function createDanmakuTestHost({ pluginDir, settings = {}, mediaItems = [], fetc
     kv,
     context: host.context,
     serve: (route, query = {}) => root.serve[route]({ method: "GET", route, query, headers: {} }),
+    invoke: (action, payload = {}) => {
+      const spec = root.actions?.[action]
+      if (!spec) throw new Error(`missing action ${action}`)
+      return typeof spec === "function" ? spec(payload) : spec.handler(payload)
+    },
   }
 }
 
@@ -659,9 +700,241 @@ test("cold search relaxes single-source timeouts to 30s/18s under 55s budget and
   assert.equal(fallbackCalls[0].timeoutMs, 22_000)
 })
 
-test("frontend entry registers complete zh/en translations matching plugin.json without injecting UI slots", async () => {
+test("manual source binding overrides auto matching, supports offset, single-episode override, disable, and restore", async () => {
+  const calls = []
+  const host = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    settings: { serviceUrl: "https://danmu.test/token" },
+    mediaItems: [
+      { id: 500, itemType: "Series", title: "三体", productionYear: 2023 },
+      { id: 510, parentId: 500, itemType: "Season", seriesId: 500, seasonNumber: 1, title: "第 1 季" },
+      { id: 511, parentId: 510, itemType: "Episode", seriesId: 500, seriesTitle: "三体", title: "第1集", seasonNumber: 1, episodeNumber: 1 },
+      { id: 512, parentId: 510, itemType: "Episode", seriesId: 500, seriesTitle: "三体", title: "第13集", seasonNumber: 1, episodeNumber: 13 },
+    ],
+    fetchImpl: async (url) => {
+      calls.push(url)
+      if (url.includes("/search/episodes")) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            animes: [
+              {
+                animeId: 1001,
+                animeTitle: "三体 (2023) from bilibili",
+                episodes: [
+                  { episodeId: 10011, episodeTitle: "第1集" },
+                  { episodeId: 10012, episodeTitle: "第13集" },
+                ],
+              },
+              {
+                animeId: 2002,
+                animeTitle: "三体 (2023) from iqiyi",
+                episodes: [
+                  { episodeId: 20021, episodeTitle: "第1集" },
+                  { episodeId: 20022, episodeTitle: "第2集" },
+                ],
+              },
+            ],
+          }),
+        }
+      }
+      if (url.includes("/comment/10011")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ count: 1, comments: [{ cid: 1, p: "1.0,1,16777215,u", m: "B站自动第1集" }] }),
+        }
+      }
+      if (url.includes("/comment/20021")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ count: 1, comments: [{ cid: 2, p: "1.0,1,16777215,u", m: "爱奇艺手动第1集" }] }),
+        }
+      }
+      if (url.includes("/comment/20022")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () => JSON.stringify({ count: 1, comments: [{ cid: 3, p: "2.0,1,16777215,u", m: "爱奇艺单集第2集" }] }),
+        }
+      }
+      return { status: 404, ok: false, text: async () => "" }
+    },
+  })
+
+  // 1. Default auto match picks higher-ranked bilibili.
+  const autoRes = await host.serve("comments", { mediaId: "511" })
+  assert.equal(JSON.parse(autoRes.body).comments[0].m, "B站自动第1集")
+
+  // 2. Search candidates returns both platforms.
+  const searchRes = await host.invoke("searchCandidates", { mediaId: 500, seasonNumber: 1, keyword: "三体" })
+  assert.equal(searchRes.candidates.length, 2)
+  assert.equal(searchRes.platforms.length, 2)
+  const iqiyiCand = searchRes.candidates.find((c) => c.platform === "iqiyi")
+  assert.ok(iqiyiCand)
+
+  // 3. Bind Season 1 to iqiyi with offset -12 (so local Ep 13 -> remote Ep 1).
+  await host.invoke("bindSource", {
+    scopeType: "season",
+    mediaId: 500,
+    seriesId: 500,
+    seasonNumber: 1,
+    episodeOffset: -12,
+    candidate: iqiyiCand,
+  })
+  const ep13Res = await host.serve("comments", { mediaId: "512" })
+  assert.equal(JSON.parse(ep13Res.body).comments[0].m, "爱奇艺手动第1集")
+
+  // 4. Single episode override beats season binding.
+  await host.invoke("bindSource", {
+    scopeType: "episode",
+    mediaId: 500,
+    seriesId: 500,
+    seasonNumber: 1,
+    episodeMediaId: 511,
+    candidate: iqiyiCand,
+    episode: iqiyiCand.episodes[1],
+  })
+  const ep1OverrideRes = await host.serve("comments", { mediaId: "511" })
+  assert.equal(JSON.parse(ep1OverrideRes.body).comments[0].m, "爱奇艺单集第2集")
+
+  // 5. listBindings and getMediaBindingDetail reflect season + episode bindings.
+  const listRes = await host.invoke("listBindings")
+  assert.equal(listRes.total, 2)
+  assert.equal(listRes.bySeriesId["500"].seasons["1"].platform, "iqiyi")
+  assert.equal(listRes.bySeriesId["500"].episodeOverrides, 1)
+
+  const detailRes = await host.invoke("getMediaBindingDetail", { mediaId: 500 })
+  assert.equal(detailRes.seasons.length, 1)
+  assert.equal(detailRes.seasons[0].binding.episodeOffset, -12)
+  assert.equal(detailRes.seasons[0].episodes[0].binding.kind, "episode")
+
+  // 6. Disable episode prevents any upstream HTTP call.
+  const callsBeforeDisable = calls.length
+  await host.invoke("bindSource", {
+    scopeType: "episode",
+    mediaId: 500,
+    seriesId: 500,
+    seasonNumber: 1,
+    episodeMediaId: 511,
+    disable: true,
+  })
+  const disabledRes = await host.serve("comments", { mediaId: "511" })
+  assert.equal(JSON.parse(disabledRes.body).count, 0)
+  assert.equal(calls.length, callsBeforeDisable)
+
+  // 7. Clear both bindings restores default automatic bilibili match.
+  await host.invoke("clearBinding", { scopeType: "episode", episodeMediaId: 511 })
+  await host.invoke("clearBinding", { scopeType: "season", seriesId: 500, seasonNumber: 1 })
+  const restoredRes = await host.serve("comments", { mediaId: "511" })
+  assert.equal(JSON.parse(restoredRes.body).comments[0].m, "B站自动第1集")
+})
+
+test("manual binding self-heals stale 404 episodeId strictly within the bound platform and probeSource handles normal/oversized", async () => {
+  const host = createDanmakuTestHost({
+    pluginDir: PLUGIN_DIR,
+    settings: { serviceUrl: "https://danmu.test/token" },
+    mediaItems: [
+      { id: 600, itemType: "Movie", title: "流浪地球2", productionYear: 2023 },
+    ],
+    fetchImpl: async (url) => {
+      if (url.includes("/search/episodes")) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            animes: [
+              {
+                animeId: 700,
+                animeTitle: "流浪地球2 (2023) from bilibili",
+                typeDescription: "电影",
+                episodes: [{ episodeId: 70001, episodeTitle: "正片" }],
+              },
+              {
+                animeId: 800,
+                animeTitle: "流浪地球2 (2023) from youku",
+                typeDescription: "电影",
+                episodes: [{ episodeId: 80099, episodeTitle: "正片" }],
+              },
+            ],
+          }),
+        }
+      }
+      if (url.includes("/comment/80001")) {
+        return { status: 404, ok: false, text: async () => "" }
+      }
+      if (url.includes("/comment/80099")) {
+        return {
+          status: 200,
+          ok: true,
+          text: async () =>
+            JSON.stringify({
+              count: 2,
+              comments: [
+                { cid: 1, p: "1.0,1,16777215,u", m: "优酷刷新后弹幕A" },
+                { cid: 2, p: "2.0,1,16777215,u", m: "优酷刷新后弹幕B" },
+              ],
+            }),
+        }
+      }
+      if (url.includes("/comment/99999")) {
+        throw new Error("response body exceeds 8 MiB limit")
+      }
+      return { status: 404, ok: false, text: async () => "" }
+    },
+  })
+
+  // Manually bind to youku with a stale episodeId (80001).
+  await host.invoke("bindSource", {
+    scopeType: "movie",
+    mediaId: 600,
+    candidate: {
+      animeId: "800",
+      rawTitle: "流浪地球2 (2023) from youku",
+      cleanTitle: "流浪地球2",
+      baseTitle: "流浪地球2",
+      platform: "youku",
+      episodes: [{ episodeId: "80001", title: "正片", episodeNumber: 1, isExtra: false }],
+    },
+  })
+
+  const res = await host.serve("comments", { mediaId: "600" })
+  const body = JSON.parse(res.body)
+  assert.equal(body.count, 2)
+  assert.equal(body.comments[0].m, "优酷刷新后弹幕A")
+  assert.equal(host.kv.get("dm:bind:m:600").candidate.episodes[0].episodeId, "80099")
+
+  // probeSource returns count + samples
+  const probeOk = await host.invoke("probeSource", {
+    candidate: host.kv.get("dm:bind:m:600").candidate,
+    targetType: "Movie",
+  })
+  assert.equal(probeOk.ok, true)
+  assert.equal(probeOk.count, 2)
+  assert.deepEqual(Array.from(probeOk.samples), ["优酷刷新后弹幕A", "优酷刷新后弹幕B"])
+
+  // probeSource gracefully reports >8 MiB oversized payloads
+  const probeLarge = await host.invoke("probeSource", {
+    candidate: {
+      animeId: "999",
+      platform: "bilibili",
+      episodes: [{ episodeId: "99999", title: "正片", episodeNumber: 1, isExtra: false }],
+    },
+    targetType: "Movie",
+  })
+  assert.equal(probeLarge.ok, true)
+  assert.equal(probeLarge.oversized, true)
+  assert.equal(formatPlatformLabel("youku", "zh"), "优酷")
+  assert.equal(formatPlatformLabel("youku", "en"), "Youku")
+})
+
+test("frontend entry registers complete zh/en translations and exposes danmaku management page", async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "plugin.json"), "utf8"))
   assert.equal(manifest.runtime?.frontend?.entry, "dist/frontend.mjs")
+  assert.equal(manifest.runtime?.frontend?.style, "dist/style.css")
+  assert.ok(fs.existsSync(path.resolve(PLUGIN_DIR, manifest.runtime.frontend.style)))
   assert.equal(typeof manifest.uninstall?.dataDescription?.zh, "string")
   assert.equal(typeof manifest.uninstall?.dataDescription?.en, "string")
   assert.ok(manifest.uninstall.dataDescription.zh.trim().length > 0)
@@ -673,7 +946,7 @@ test("frontend entry registers complete zh/en translations matching plugin.json 
   assert.equal(typeof register, "function")
 
   let registeredBundles = null
-  const registration = register({
+  const minimalRegistration = register({
     ui: {
       registerTranslations(bundles) {
         registeredBundles = bundles
@@ -682,29 +955,23 @@ test("frontend entry registers complete zh/en translations matching plugin.json 
     },
   })
 
-  assert.deepEqual(registration, {})
+  assert.deepEqual(minimalRegistration, {})
   assert.ok(registeredBundles && registeredBundles.zh && registeredBundles.en)
 
-  const expectedZh = {
-    "manifest.name": manifest.name,
-    "manifest.description": manifest.description,
-    "uninstall.dataDescription": manifest.uninstall.dataDescription.zh,
-  }
+  assert.equal(registeredBundles.zh["manifest.name"], manifest.name)
+  assert.equal(registeredBundles.zh["manifest.description"], manifest.description)
+  assert.equal(registeredBundles.zh["uninstall.dataDescription"], manifest.uninstall.dataDescription.zh)
+  assert.equal(registeredBundles.en["uninstall.dataDescription"], manifest.uninstall.dataDescription.en)
   for (const setting of manifest.settings || []) {
-    expectedZh[`settings.${setting.key}.label`] = setting.label
+    assert.equal(registeredBundles.zh[`settings.${setting.key}.label`], setting.label)
     if (setting.description) {
-      expectedZh[`settings.${setting.key}.description`] = setting.description
+      assert.equal(registeredBundles.zh[`settings.${setting.key}.description`], setting.description)
     }
     if (setting.placeholder) {
-      expectedZh[`settings.${setting.key}.placeholder`] = setting.placeholder
-    }
-    for (const opt of setting.options || []) {
-      expectedZh[`settings.${setting.key}.options.${opt.value}`] = opt.label
+      assert.equal(registeredBundles.zh[`settings.${setting.key}.placeholder`], setting.placeholder)
     }
   }
-
-  assert.deepEqual(registeredBundles.zh, expectedZh)
-  assert.deepEqual(Object.keys(registeredBundles.en).sort(), Object.keys(expectedZh).sort())
+  assert.deepEqual(Object.keys(registeredBundles.en).sort(), Object.keys(registeredBundles.zh).sort())
 
   for (const [key, value] of Object.entries(registeredBundles.en)) {
     assert.equal(typeof value, "string", `en[${key}] must be string`)
@@ -714,7 +981,61 @@ test("frontend entry registers complete zh/en translations matching plugin.json 
   assert.equal(manifest.settings?.[0]?.key, "serviceUrl")
   assert.ok(registeredBundles.zh["settings.serviceUrl.description"].includes("LogVar API"))
   assert.ok(registeredBundles.en["settings.serviceUrl.description"].includes("LogVar API"))
-  assert.equal(registeredBundles.en["uninstall.dataDescription"], manifest.uninstall.dataDescription.en)
+
+  // Full host context registers the managed danmaku sidebar page and loads both all & manual lists.
+  const fullRegistration = register({
+    ui: {
+      registerTranslations() { return () => {} },
+      t: (k) => registeredBundles.zh[k] || k,
+      language: { value: "zh" },
+      openDialog() { return { close() {} } },
+      toast: { info() {}, success() {}, error() {}, warning() {} },
+      components: {
+        PosterCard: {},
+        Button: {},
+        Input: {},
+        Select: {},
+        Tabs: {},
+        Tag: {},
+        Loading: {},
+      },
+    },
+    media: {
+      async listMedia() {
+        return {
+          items: [{ id: 1, itemType: "Movie", title: "三体", productionYear: 2023 }],
+          maxId: 1,
+          nextCursor: null,
+          hasMore: false,
+        }
+      },
+      async getMedia(id) {
+        return id === 1 ? { id: 1, itemType: "Movie", title: "三体", productionYear: 2023 } : null
+      },
+    },
+    plugin: {
+      async invoke(action) {
+        if (action === "listBindings") {
+          return {
+            items: [{ scopeType: "movie", mediaId: 1, kind: "candidate", platform: "bilibili", animeTitle: "三体", updatedAt: 100 }],
+            byMediaId: { "1": { scopeType: "movie", mediaId: 1, kind: "candidate", platform: "bilibili", animeTitle: "三体" } },
+            bySeriesId: {},
+            total: 1,
+          }
+        }
+        return {}
+      },
+    },
+    navigation: { openPluginSettings() {} },
+  })
+
+  assert.ok(fullRegistration.page)
+  assert.equal(fullRegistration.page.layout, "poster-grid")
+  const allPage = await fullRegistration.page.load({ keyword: "", page: 1, pageSize: 30, filters: { type: "all", status: "all" } })
+  assert.equal(allPage.items.length, 1)
+  const manualPage = await fullRegistration.page.load({ keyword: "", page: 1, pageSize: 30, filters: { type: "all", status: "manual" } })
+  assert.equal(manualPage.items.length, 1)
+  assert.equal(manualPage.items[0].id, 1)
 
   // Backward-compatible with hosts without registerTranslations
   assert.deepEqual(register({}), {})

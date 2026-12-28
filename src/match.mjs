@@ -12,6 +12,28 @@ const PLATFORM_RULES = [
   { id: "mgtv", rank: 10, re: /(?:mgtv|芒果)/i },
 ]
 
+export const PLATFORM_LABELS = {
+  bilibili: { zh: "哔哩哔哩", en: "Bilibili" },
+  tencent: { zh: "腾讯视频", en: "Tencent" },
+  iqiyi: { zh: "爱奇艺", en: "iQIYI" },
+  youku: { zh: "优酷", en: "Youku" },
+  mgtv: { zh: "芒果TV", en: "MangoTV" },
+  dandan: { zh: "弹弹play", en: "Dandanplay" },
+  dandanplay: { zh: "弹弹play", en: "Dandanplay" },
+  renren: { zh: "人人视频", en: "Renren" },
+  hanjukankan: { zh: "韩剧看看", en: "Hanjukankan" },
+  bahamut: { zh: "巴哈姆特", en: "Bahamut" },
+  hongguo: { zh: "红果短剧", en: "Hongguo" },
+  other: { zh: "其他源", en: "Other" },
+}
+
+export function formatPlatformLabel(platformId, lang = "zh") {
+  const id = String(platformId || "").trim().toLowerCase() || "other"
+  const entry = PLATFORM_LABELS[id]
+  if (entry) return lang === "en" ? entry.en : entry.zh
+  return id
+}
+
 export function hasCjk(value) {
   return CJK_RE.test(String(value || ""))
 }
@@ -222,6 +244,14 @@ function detectPlatform(rawTitle, firstEpisode, sourceHint) {
   for (const rule of PLATFORM_RULES) {
     if (rule.re.test(hay)) return { id: rule.id, rank: rule.rank }
   }
+  const fromMatch = /\bfrom\s+([a-z0-9_.-]+)\s*$/i.exec(String(rawTitle || "").trim())
+  if (fromMatch && fromMatch[1]) {
+    return { id: fromMatch[1].toLowerCase(), rank: 8 }
+  }
+  const hint = String(sourceHint || "").trim().toLowerCase()
+  if (hint && /^[a-z0-9_.-]+$/.test(hint)) {
+    return { id: hint, rank: 8 }
+  }
   return { id: "other", rank: 8 }
 }
 
@@ -308,6 +338,7 @@ export function parseAnimeCandidate(raw) {
     cleanTitle,
     baseTitle,
     platform: platform.id,
+    platformLabel: formatPlatformLabel(platform.id, "zh"),
     platformRank: platform.rank,
     category,
     year,
@@ -435,8 +466,13 @@ export function pickEpisode(candidate, target = {}) {
   if (target.itemType === "Movie") {
     return episodes.find((e) => !e.isExtra) || episodes[0]
   }
-  const epNum = Number(target.episodeNumber) || 0
+  const rawEpNum = Number(target.episodeNumber) || 0
+  const offset = Number(target.episodeOffset) || 0
+  const epNum = rawEpNum > 0 ? rawEpNum + offset : 0
   const nonExtra = episodes.filter((e) => !e.isExtra)
+  if (rawEpNum > 0 && epNum <= 0) {
+    return null
+  }
   if (epNum > 0) {
     const exact = nonExtra.find((e) => e.episodeNumber === epNum)
     if (exact) return exact

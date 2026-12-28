@@ -2,20 +2,21 @@
   "apiVersion": "2.0",
   "id": "danmaku",
   "name": "弹幕",
-  "version": "2.0.5",
+  "version": "2.1.0",
   "minAppVersion": "1.0.8",
   "author": "LazyCat",
-  "description": "播放时实时匹配并拉取弹幕，支持 danmu_api、misaka_danmu_server、弹弹play v2、DPlayer、DMKU 及自定义 URL 模板，免入库开箱即用。",
+  "description": "播放时实时匹配并拉取弹幕，支持手动指定影片/剧集弹幕平台源、试拉检测、集数偏移与单集覆盖；未手动指定时默认自动匹配，免入库开箱即用。",
   "runtime": {
     "backend": "dist/backend.js",
     "frontend": {
-      "entry": "dist/frontend.mjs"
+      "entry": "dist/frontend.mjs",
+      "style": "dist/style.css"
     }
   },
   "uninstall": {
     "dataDescription": {
-      "zh": "弹幕服务配置、缓存数据",
-      "en": "danmaku service settings, cached data"
+      "zh": "弹幕服务配置、手动源绑定记录、缓存数据",
+      "en": "danmaku service settings, manual source bindings, cached data"
     }
   },
   "permissions": [

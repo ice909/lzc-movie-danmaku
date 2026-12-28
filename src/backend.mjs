@@ -5,6 +5,7 @@ import {
   detectEffectiveApiMode,
   extractYear,
   fileBaseName,
+  formatPlatformLabel,
   hasCjk,
   interpolateTemplateUrl,
   isContinuousAbsoluteMatch,
@@ -20,6 +21,7 @@ import {
 
 const DEFAULT_SERVICE_URL = "https://danmaku.axy.asia/lazycat"
 const EMPTY_RESPONSE_BODY = JSON.stringify({ count: 0, comments: [] })
+const MANUAL_BINDING_PREFIX = "dm:bind:"
 const SEARCH_CACHE_TTL_SEC = 6 * 60 * 60
 const EMPTY_MATCH_CACHE_TTL_SEC = 5 * 60
 const MIN_MATCH_SCORE = 55
@@ -29,6 +31,184 @@ const FALLBACK_AWARE_SEARCH_TIMEOUT_MS = 22000
 const FALLBACK_AWARE_SEARCH_RETRY_TIMEOUT_MS = 12000
 const FALLBACK_AWARE_COMMENT_TIMEOUT_MS = 22000
 const SINGLE_SOURCE_TEXT_COMMENT_TIMEOUT_MS = 28000
+const PROBE_TIMEOUT_MS = 15000
+
+function getEffectiveSettings() {
+  const rawSettings = host?.settings?.all?.() || {}
+  return {
+    ...rawSettings,
+    serviceUrl: isHttpUrl(rawSettings.serviceUrl) ? rawSettings.serviceUrl : DEFAULT_SERVICE_URL,
+  }
+}
+
+function movieBindingKey(mediaId) {
+  return `${MANUAL_BINDING_PREFIX}m:${Number(mediaId)}`
+}
+
+function seasonBindingKey(seriesId, seasonNumber) {
+  return `${MANUAL_BINDING_PREFIX}s:${Number(seriesId)}:season${Number(seasonNumber)}`
+}
+
+function episodeBindingKey(episodeMediaId) {
+  return `${MANUAL_BINDING_PREFIX}e:${Number(episodeMediaId)}`
+}
+
+function getKvJson(key) {
+  if (!key || typeof host?.kv?.get !== "function") return null
+  try {
+    const res = host.kv.get(key, { scope: "user" })
+    if (!res || !res.found || res.value === undefined || res.value === null) return null
+    return typeof res.value === "string" ? JSON.parse(res.value) : res.value
+  } catch {
+    return null
+  }
+}
+
+function setKvJson(key, value) {
+  if (!key || typeof host?.kv?.set !== "function") return
+  host.kv.set(key, value, { scope: "user" })
+}
+
+function deleteKvKey(key) {
+  if (!key || typeof host?.kv?.delete !== "function") return
+  try {
+    host.kv.delete(key, { scope: "user" })
+  } catch {
+    // best-effort delete
+  }
+}
+
+function listAllManualBindings() {
+  if (typeof host?.kv?.list !== "function") return []
+  const items = []
+  let cursor = undefined
+  for (let page = 0; page < 10; page++) {
+    const res = host.kv.list({
+      scope: "user",
+      prefix: MANUAL_BINDING_PREFIX,
+      limit: 200,
+      ...(cursor ? { cursor } : {}),
+    })
+    const batch = Array.isArray(res?.items) ? res.items : []
+    for (const entry of batch) {
+      if (!entry?.key || !entry?.value) continue
+      const value = typeof entry.value === "string" ? (() => { try { return JSON.parse(entry.value) } catch { return null } })() : entry.value
+      if (value && typeof value === "object") {
+        items.push({ key: entry.key, value, updatedAt: Number(entry.updatedAt || value.updatedAt || 0) })
+      }
+    }
+    if (!res?.nextCursor || batch.length === 0) break
+    cursor = res.nextCursor
+  }
+  return items
+}
+
+function sanitizeEpisodeForStorage(ep) {
+  if (!ep || typeof ep !== "object") return null
+  const episodeId = ep.episodeId !== undefined && ep.episodeId !== null ? String(ep.episodeId).trim() : ""
+  const directUrl = isHttpUrl(ep.directUrl) ? String(ep.directUrl).trim() : ""
+  const url = isHttpUrl(ep.url) ? String(ep.url).trim() : ""
+  if (!episodeId && !directUrl && !url) return null
+  return {
+    episodeId,
+    directUrl,
+    url,
+    episodeNumber: Number(ep.episodeNumber) || 0,
+    title: String(ep.title || ep.episodeTitle || "").trim(),
+    isExtra: Boolean(ep.isExtra),
+  }
+}
+
+function sanitizeCandidateForStorage(cand, fallbackServiceBase = "") {
+  if (!cand || typeof cand !== "object") return null
+  const episodes = (Array.isArray(cand.episodes) ? cand.episodes : [])
+    .map(sanitizeEpisodeForStorage)
+    .filter(Boolean)
+  if (!episodes.length) return null
+  const platform = String(cand.platform || "other").trim().toLowerCase() || "other"
+  const cleanTitle = String(cand.cleanTitle || cand.rawTitle || cand.animeTitle || "").trim()
+  return {
+    animeId: String(cand.animeId || cleanTitle),
+    rawTitle: String(cand.rawTitle || cleanTitle),
+    cleanTitle,
+    baseTitle: String(cand.baseTitle || cleanTitle),
+    platform,
+    platformLabel: String(cand.platformLabel || formatPlatformLabel(platform, "zh")),
+    category: String(cand.category || ""),
+    year: Number(cand.year) || 0,
+    seasonNumber: Number(cand.seasonNumber) || 0,
+    episodeCount: Number(cand.episodeCount) || episodes.filter((e) => !e.isExtra).length || episodes.length,
+    serviceBase: isHttpUrl(cand.serviceBase) ? String(cand.serviceBase).trim() : fallbackServiceBase,
+    episodes,
+  }
+}
+
+function summarizeBinding(record) {
+  if (!record || typeof record !== "object") return null
+  const base = {
+    kind: record.kind,
+    scopeType: record.scopeType,
+    mediaId: Number(record.mediaId) || 0,
+    seriesId: Number(record.seriesId) || 0,
+    seasonNumber: Number(record.seasonNumber) || 0,
+    episodeMediaId: Number(record.episodeMediaId) || 0,
+    episodeOffset: Number(record.episodeOffset) || 0,
+    updatedAt: Number(record.updatedAt) || 0,
+  }
+  if (record.kind === "disabled") {
+    return base
+  }
+  if (record.kind === "episode") {
+    const platform = String(record.platform || "other")
+    return {
+      ...base,
+      animeId: String(record.animeId || ""),
+      animeTitle: String(record.animeTitle || ""),
+      platform,
+      platformLabel: String(record.platformLabel || formatPlatformLabel(platform, "zh")),
+      episode: record.episode || null,
+    }
+  }
+  const cand = record.candidate || {}
+  const platform = String(cand.platform || "other")
+  return {
+    ...base,
+    animeId: String(cand.animeId || ""),
+    animeTitle: String(cand.cleanTitle || cand.rawTitle || ""),
+    rawTitle: String(cand.rawTitle || ""),
+    platform,
+    platformLabel: String(cand.platformLabel || formatPlatformLabel(platform, "zh")),
+    year: Number(cand.year) || 0,
+    category: String(cand.category || ""),
+    episodeCount: Number(cand.episodeCount) || (Array.isArray(cand.episodes) ? cand.episodes.length : 0),
+  }
+}
+
+function resolveManualBindingForTarget(target) {
+  if (!target) return null
+  if (target.itemType === "Episode" && target.mediaId > 0) {
+    const epKey = episodeBindingKey(target.mediaId)
+    const epBind = getKvJson(epKey)
+    if (epBind && typeof epBind === "object") {
+      return { key: epKey, binding: epBind, scopeType: "episode" }
+    }
+  }
+  if (target.seriesId > 0 && target.seasonNumber > 0) {
+    const sKey = seasonBindingKey(target.seriesId, target.seasonNumber)
+    const sBind = getKvJson(sKey)
+    if (sBind && typeof sBind === "object") {
+      return { key: sKey, binding: sBind, scopeType: "season" }
+    }
+  }
+  if (target.mediaId > 0) {
+    const mKey = movieBindingKey(target.mediaId)
+    const mBind = getKvJson(mKey)
+    if (mBind && typeof mBind === "object") {
+      return { key: mKey, binding: mBind, scopeType: "movie" }
+    }
+  }
+  return null
+}
 
 function jsonResponse(payload, opts = {}) {
   const status = opts.status || 200
@@ -273,7 +453,10 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target, opts = {}) {
   const firstAttemptTimeoutCap = hasFallback ? FALLBACK_AWARE_SEARCH_TIMEOUT_MS : SINGLE_SOURCE_SEARCH_TIMEOUT_MS
   const retryAttemptTimeoutCap = hasFallback ? FALLBACK_AWARE_SEARCH_RETRY_TIMEOUT_MS : SINGLE_SOURCE_SEARCH_RETRY_TIMEOUT_MS
   const minRetryBudget = hasFallback ? 16000 : 8000
-  const keywords = buildSearchKeywords(target)
+  const overrideKeywords = Array.isArray(opts.keywordsOverride)
+    ? opts.keywordsOverride.map((k) => String(k || "").trim()).filter(Boolean)
+    : []
+  const keywords = overrideKeywords.length ? overrideKeywords : buildSearchKeywords(target)
   const collected = []
   let hadUpstreamError = false
 
@@ -354,7 +537,7 @@ async function searchSingleV2Endpoint(serviceUrl, settings, target, opts = {}) {
     }
   }
 
-  const matchFileNames = buildMatchFileNames(target)
+  const matchFileNames = opts.skipMatchFallback ? [] : buildMatchFileNames(target)
   if (!pickBestRankedCandidate(collected, target, settings).best && !hadUpstreamError && matchFileNames.length) {
     for (const mf of matchFileNames) {
       const matchBudget = remainingBudgetMs(2500)
@@ -501,7 +684,7 @@ function hashString(str) {
   return h.toString(36)
 }
 
-async function resolveV2Candidate(settings, target, opts = {}) {
+function buildSearchCacheKey(target) {
   const rev = Number(host.context?.settingsRevision) || 1
   const scopeKey = target.seriesId > 0
     ? `s${target.seriesId}:season${target.seasonNumber}`
@@ -512,7 +695,11 @@ async function resolveV2Candidate(settings, target, opts = {}) {
     : [target.itemType, target.title, target.originalTitle, target.tmdbId, target.year, target.fileName])
     .map((v) => String(v ?? ""))
     .join("|")
-  const cacheKey = `dm:search:rev${rev}:${scopeKey}:${hashString(metaKey)}`
+  return `dm:search:rev${rev}:${scopeKey}:${hashString(metaKey)}`
+}
+
+async function resolveV2Candidate(settings, target, opts = {}) {
+  const cacheKey = buildSearchCacheKey(target)
 
   if (!opts.skipCache) {
     const cached = getCacheJson(cacheKey)
@@ -753,7 +940,798 @@ async function fetchEpisodeComments(candidate, episode, settings) {
   return { payload: null, rateLimited: sawRateLimit }
 }
 
+function clearRawCommentCacheForEpisode(episode) {
+  const epKey = resolveEpisodeCacheId(episode)
+  if (!epKey) return
+  const rawKey = buildRawCommentCacheKey(epKey)
+  deleteKvKey(rawKey)
+  deleteCacheKey(rawKey)
+}
+
+function clearCachesForBinding(oldRecord, targetHint) {
+  if (targetHint) {
+    deleteCacheKey(buildSearchCacheKey(targetHint))
+  }
+  if (!oldRecord || typeof oldRecord !== "object") return
+  if (oldRecord.kind === "episode" && oldRecord.episode) {
+    clearRawCommentCacheForEpisode(oldRecord.episode)
+  } else if (oldRecord.kind === "candidate" && Array.isArray(oldRecord.candidate?.episodes)) {
+    for (const ep of oldRecord.candidate.episodes.slice(0, 200)) {
+      clearRawCommentCacheForEpisode(ep)
+    }
+  }
+}
+
+async function searchAllV2Candidates(settings, target, opts = {}) {
+  const primaryBase = resolveApiBase(settings.serviceUrl)
+  const fallbackBase = isHttpUrl(settings.fallbackServiceUrl) ? resolveApiBase(settings.fallbackServiceUrl) : ""
+  const hasFallback = Boolean(fallbackBase && fallbackBase !== primaryBase)
+
+  const primary = await searchSingleV2Endpoint(settings.serviceUrl, settings, target, {
+    hasFallback,
+    keywordsOverride: opts.keywordsOverride,
+    skipMatchFallback: opts.skipMatchFallback,
+  })
+  let candidates = [...primary.candidates]
+  let hadUpstreamError = primary.hadUpstreamError
+
+  if (hasFallback && (!candidates.length || opts.includeFallback)) {
+    const fb = await searchSingleV2Endpoint(settings.fallbackServiceUrl, settings, target, {
+      hasFallback: false,
+      keywordsOverride: opts.keywordsOverride,
+      skipMatchFallback: opts.skipMatchFallback,
+    })
+    const seen = new Set(candidates.map((c) => `${c.serviceBase}|${c.platform}|${c.animeId}`))
+    for (const item of fb.candidates) {
+      const sig = `${item.serviceBase}|${item.platform}|${item.animeId}`
+      if (!seen.has(sig)) {
+        seen.add(sig)
+        candidates.push(item)
+      }
+    }
+    hadUpstreamError = hadUpstreamError && fb.hadUpstreamError
+  }
+  return { candidates, hadUpstreamError }
+}
+
+function matchSamePlatformCandidate(candidates, prevCandidate, target) {
+  const prevPlatform = String(prevCandidate?.platform || "").trim().toLowerCase()
+  const samePlatform = prevPlatform
+    ? candidates.filter((c) => String(c.platform || "").trim().toLowerCase() === prevPlatform)
+    : candidates
+  if (!samePlatform.length) return null
+
+  const prevId = String(prevCandidate?.animeId || "")
+  const exactId = prevId ? samePlatform.find((c) => String(c.animeId || "") === prevId) : null
+  if (exactId) return exactId
+
+  const prevNormClean = normalizeTitle(prevCandidate?.cleanTitle || prevCandidate?.rawTitle || "")
+  const prevNormBase = normalizeTitle(prevCandidate?.baseTitle || "")
+  const exactTitle = samePlatform.find((c) => {
+    const nc = normalizeTitle(c.cleanTitle || c.rawTitle || "")
+    const nb = normalizeTitle(c.baseTitle || "")
+    const seasonOk =
+      !(Number(prevCandidate?.seasonNumber) > 0 && Number(c.seasonNumber) > 0) ||
+      Number(prevCandidate.seasonNumber) === Number(c.seasonNumber)
+    return seasonOk && ((prevNormClean && nc === prevNormClean) || (prevNormBase && nb === prevNormBase))
+  })
+  if (exactTitle) return exactTitle
+
+  const ranked = rankAnimeCandidates(samePlatform, target, { preferredPlatform: prevPlatform || "auto" })
+  return ranked[0] || null
+}
+
+async function refreshManualBoundCandidate(manual, settings, target) {
+  const prevCandidate = manual.binding.candidate
+  const keyword = String(prevCandidate?.cleanTitle || prevCandidate?.baseTitle || target.title || "").trim()
+  if (!keyword || remainingBudgetMs() < 6000) return null
+
+  const { candidates } = await searchAllV2Candidates(settings, target, {
+    keywordsOverride: [keyword],
+    skipMatchFallback: true,
+  })
+  const matched = matchSamePlatformCandidate(candidates, prevCandidate, target)
+  if (!matched) return null
+
+  const refreshedCandidate = sanitizeCandidateForStorage(matched, resolveApiBase(settings.serviceUrl))
+  if (!refreshedCandidate) return null
+
+  const updatedRecord = {
+    ...manual.binding,
+    candidate: refreshedCandidate,
+    updatedAt: Date.now(),
+  }
+  try {
+    setKvJson(manual.key, updatedRecord)
+  } catch {
+    // non-fatal
+  }
+  return refreshedCandidate
+}
+
+async function serveManualBinding(manual, settings, target, startedAt) {
+  const { binding } = manual
+  if (binding.kind === "disabled") {
+    logInfo("danmaku disabled by manual binding", {
+      mediaId: target.mediaId,
+      scopeType: manual.scopeType,
+      title: target.title,
+    })
+    return jsonResponse(EMPTY_RESPONSE_BODY)
+  }
+
+  if (binding.kind === "episode") {
+    const episode = sanitizeEpisodeForStorage(binding.episode)
+    if (!episode) return jsonResponse(EMPTY_RESPONSE_BODY)
+    const epCandidate = {
+      animeId: String(binding.animeId || ""),
+      cleanTitle: String(binding.animeTitle || target.title || ""),
+      rawTitle: String(binding.animeTitle || target.title || ""),
+      platform: String(binding.platform || "other"),
+      serviceBase: isHttpUrl(binding.serviceBase) ? binding.serviceBase : resolveApiBase(settings.serviceUrl),
+      episodes: [episode],
+    }
+    const { payload, rateLimited } = await fetchEpisodeComments(epCandidate, episode, settings)
+    if (!payload) {
+      if (rateLimited) return errorResponse(429, "danmaku upstream rate limited")
+      return errorResponse(504, "danmaku comment fetch failed")
+    }
+    if (payload.kind === "cacheFile") {
+      logInfo("danmaku served manual episode cacheFile", {
+        mediaId: target.mediaId,
+        animeTitle: epCandidate.cleanTitle,
+        platform: epCandidate.platform,
+        episodeId: episode.episodeId || "",
+        sizeBytes: payload._size || 0,
+        cached: Boolean(payload._cached),
+        elapsedMs: Date.now() - startedAt,
+      })
+      return { kind: "cacheFile", key: payload.key, contentType: payload.contentType }
+    }
+    logInfo("danmaku served manual episode", {
+      mediaId: target.mediaId,
+      animeTitle: epCandidate.cleanTitle,
+      platform: epCandidate.platform,
+      episodeId: episode.episodeId || "",
+      count: payload.count ?? 0,
+      elapsedMs: Date.now() - startedAt,
+    })
+    return jsonResponse(payload)
+  }
+
+  let candidate = binding.candidate
+  if (!candidate || !Array.isArray(candidate.episodes) || !candidate.episodes.length) {
+    return jsonResponse(EMPTY_RESPONSE_BODY)
+  }
+
+  const episodeOffset = Number(binding.episodeOffset) || 0
+  const effectiveTarget = episodeOffset ? { ...target, episodeOffset } : target
+  let episode = pickEpisode(candidate, effectiveTarget)
+  let refreshedOnce = false
+
+  if (!episode && remainingBudgetMs() >= 6000) {
+    refreshedOnce = true
+    const refreshed = await refreshManualBoundCandidate(manual, settings, effectiveTarget)
+    if (refreshed) {
+      candidate = refreshed
+      episode = pickEpisode(candidate, effectiveTarget)
+    }
+  }
+
+  if (!episode) {
+    logWarn("danmaku manual binding episode not found", {
+      mediaId: target.mediaId,
+      title: target.title,
+      animeTitle: candidate.cleanTitle || candidate.rawTitle || "",
+      platform: candidate.platform || "",
+      episodeNumber: target.episodeNumber,
+      episodeOffset,
+    })
+    return jsonResponse(EMPTY_RESPONSE_BODY, { cacheTtlSec: EMPTY_MATCH_CACHE_TTL_SEC })
+  }
+
+  let { payload, rateLimited } = await fetchEpisodeComments(candidate, episode, settings)
+  if (!payload && !rateLimited && !refreshedOnce && remainingBudgetMs() >= 6000) {
+    logInfo("danmaku manual binding episode stale, refreshing same platform", {
+      mediaId: target.mediaId,
+      animeTitle: candidate.cleanTitle || candidate.rawTitle || "",
+      platform: candidate.platform || "",
+      staleEpisodeId: episode.episodeId || "",
+    })
+    const refreshed = await refreshManualBoundCandidate(manual, settings, effectiveTarget)
+    if (refreshed) {
+      candidate = refreshed
+      const refreshedEpisode = pickEpisode(candidate, effectiveTarget)
+      if (refreshedEpisode) {
+        episode = refreshedEpisode
+        const retried = await fetchEpisodeComments(candidate, episode, settings)
+        payload = retried.payload
+        rateLimited = retried.rateLimited
+      }
+    }
+  }
+
+  if (!payload) {
+    logWarn("danmaku manual binding comment fetch empty", {
+      mediaId: target.mediaId,
+      title: target.title,
+      animeTitle: candidate.cleanTitle || candidate.rawTitle || "",
+      platform: candidate.platform || "",
+      episodeId: episode.episodeId || "",
+      rateLimited,
+      elapsedMs: Date.now() - startedAt,
+    })
+    if (rateLimited) return errorResponse(429, "danmaku upstream rate limited")
+    return errorResponse(504, "danmaku comment fetch failed")
+  }
+
+  if (payload.kind === "cacheFile") {
+    logInfo("danmaku served manual cacheFile", {
+      mediaId: target.mediaId,
+      title: target.title,
+      animeTitle: candidate.cleanTitle || candidate.rawTitle || "",
+      platform: candidate.platform || "",
+      episodeId: episode.episodeId || "",
+      sizeBytes: payload._size || 0,
+      cached: Boolean(payload._cached),
+      elapsedMs: Date.now() - startedAt,
+    })
+    return { kind: "cacheFile", key: payload.key, contentType: payload.contentType }
+  }
+
+  logInfo("danmaku served manual", {
+    mediaId: target.mediaId,
+    title: target.title,
+    animeTitle: candidate.cleanTitle || candidate.rawTitle || "",
+    platform: candidate.platform || "",
+    episodeId: episode.episodeId || "",
+    count: payload.count ?? 0,
+    elapsedMs: Date.now() - startedAt,
+  })
+  return jsonResponse(payload)
+}
+
+function listAllChildren(parentMediaId) {
+  if (typeof host?.ext?.media?.children !== "function" || !(parentMediaId > 0)) return []
+  const items = []
+  let afterId = 0
+  for (let page = 0; page < 20; page++) {
+    const res = host.ext.media.children(parentMediaId, { afterId, limit: 100 })
+    const batch = Array.isArray(res?.items) ? res.items : []
+    items.push(...batch)
+    if (!res?.hasMore || !res?.nextCursor || batch.length === 0) break
+    afterId = Number(res.nextCursor)
+  }
+  return items
+}
+
+function buildProbeUrls(candidate, episode, settings) {
+  const urls = []
+  const primaryBase = candidate?.serviceBase || resolveApiBase(settings.serviceUrl)
+  const fallbackBase = resolveApiBase(settings.fallbackServiceUrl)
+  if (episode?.directUrl) urls.push(episode.directUrl)
+  if (episode?.episodeId && primaryBase) {
+    urls.push(`${primaryBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`)
+  }
+  if (episode?.url && primaryBase) {
+    urls.push(`${primaryBase}/extcomment?url=${encodeURIComponent(episode.url)}`)
+  }
+  if (fallbackBase && fallbackBase !== primaryBase) {
+    if (episode?.episodeId) {
+      urls.push(`${fallbackBase}/comment/${encodeURIComponent(episode.episodeId)}?withRelated=true`)
+    }
+    if (episode?.url) {
+      urls.push(`${fallbackBase}/extcomment?url=${encodeURIComponent(episode.url)}`)
+    }
+  }
+  return urls
+}
+
+const actions = {
+  async listBindings() {
+    const settings = getEffectiveSettings()
+    const entries = listAllManualBindings()
+    const byMediaId = {}
+    const bySeriesId = {}
+    const items = []
+
+    for (const entry of entries) {
+      const summary = summarizeBinding(entry.value)
+      if (!summary) continue
+      items.push(summary)
+      if (summary.scopeType === "movie" && summary.mediaId > 0) {
+        byMediaId[String(summary.mediaId)] = summary
+      } else if (summary.scopeType === "season" && summary.seriesId > 0) {
+        const sKey = String(summary.seriesId)
+        if (!bySeriesId[sKey]) bySeriesId[sKey] = { seasons: {}, episodeOverrides: 0 }
+        bySeriesId[sKey].seasons[String(summary.seasonNumber)] = summary
+      } else if (summary.scopeType === "episode" && summary.episodeMediaId > 0) {
+        byMediaId[String(summary.episodeMediaId)] = summary
+        if (summary.seriesId > 0) {
+          const sKey = String(summary.seriesId)
+          if (!bySeriesId[sKey]) bySeriesId[sKey] = { seasons: {}, episodeOverrides: 0 }
+          bySeriesId[sKey].episodeOverrides += 1
+        }
+      }
+    }
+
+    return {
+      items,
+      byMediaId,
+      bySeriesId,
+      total: items.length,
+      serviceUrl: settings.serviceUrl,
+      apiMode: detectEffectiveApiMode(settings),
+    }
+  },
+
+  async getMediaBindingDetail(payload = {}) {
+    const mediaId = Number(payload?.mediaId)
+    if (!Number.isInteger(mediaId) || mediaId <= 0) {
+      throw new Error("invalid mediaId")
+    }
+    const item = host.ext.media.get(mediaId)
+    if (!item) {
+      throw new Error("media not found")
+    }
+    const settings = getEffectiveSettings()
+    const itemType = String(item.itemType || "Movie")
+    const result = {
+      media: {
+        id: Number(item.id) || mediaId,
+        itemType,
+        title: String(item.title || ""),
+        originalTitle: String(item.originalTitle || ""),
+        year: extractYear(item),
+        poster: String(item.poster || ""),
+      },
+      apiMode: detectEffectiveApiMode(settings),
+      serviceUrl: settings.serviceUrl,
+      movieBinding: null,
+      seasons: [],
+    }
+
+    if (itemType === "Series") {
+      const children = listAllChildren(mediaId)
+      const seasonNodes = children
+        .filter((c) => String(c?.itemType) === "Season")
+        .sort((a, b) => (Number(a.seasonNumber) || 0) - (Number(b.seasonNumber) || 0))
+
+      if (seasonNodes.length) {
+        for (const season of seasonNodes) {
+          const seasonNumber = Number(season.seasonNumber) || 0
+          if (seasonNumber <= 0) continue
+          const eps = listAllChildren(Number(season.id))
+            .filter((e) => String(e?.itemType) === "Episode")
+            .sort((a, b) => (Number(a.episodeNumber) || 0) - (Number(b.episodeNumber) || 0))
+          const sBind = getKvJson(seasonBindingKey(mediaId, seasonNumber))
+          const episodeList = eps.map((ep) => {
+            const epId = Number(ep.id)
+            const epBind = getKvJson(episodeBindingKey(epId))
+            return {
+              id: epId,
+              title: String(ep.title || ""),
+              seasonNumber,
+              episodeNumber: Number(ep.episodeNumber) || 0,
+              binding: summarizeBinding(epBind),
+            }
+          })
+          result.seasons.push({
+            id: Number(season.id),
+            seasonNumber,
+            title: String(season.title || ""),
+            episodeCount: episodeList.length || Number(season.episodeCount) || 0,
+            binding: summarizeBinding(sBind),
+            boundCandidate: sBind?.kind === "candidate" ? sBind.candidate : null,
+            episodes: episodeList,
+          })
+        }
+      } else {
+        const directEps = children
+          .filter((c) => String(c?.itemType) === "Episode")
+          .sort((a, b) => (Number(a.episodeNumber) || 0) - (Number(b.episodeNumber) || 0))
+        const grouped = new Map()
+        for (const ep of directEps) {
+          const sn = Number(ep.seasonNumber) || 1
+          if (!grouped.has(sn)) grouped.set(sn, [])
+          grouped.get(sn).push(ep)
+        }
+        const sortedSeasons = [...grouped.keys()].sort((a, b) => a - b)
+        if (!sortedSeasons.length) sortedSeasons.push(1)
+        for (const seasonNumber of sortedSeasons) {
+          const sBind = getKvJson(seasonBindingKey(mediaId, seasonNumber))
+          const eps = (grouped.get(seasonNumber) || []).map((ep) => {
+            const epId = Number(ep.id)
+            const epBind = getKvJson(episodeBindingKey(epId))
+            return {
+              id: epId,
+              title: String(ep.title || ""),
+              seasonNumber,
+              episodeNumber: Number(ep.episodeNumber) || 0,
+              binding: summarizeBinding(epBind),
+            }
+          })
+          result.seasons.push({
+            id: 0,
+            seasonNumber,
+            title: "",
+            episodeCount: eps.length,
+            binding: summarizeBinding(sBind),
+            boundCandidate: sBind?.kind === "candidate" ? sBind.candidate : null,
+            episodes: eps,
+          })
+        }
+      }
+    } else {
+      const mBind = getKvJson(movieBindingKey(mediaId))
+      result.movieBinding = summarizeBinding(mBind)
+      result.boundCandidate = mBind?.kind === "candidate" ? mBind.candidate : null
+    }
+
+    return result
+  },
+
+  async searchCandidates(payload = {}) {
+    const settings = getEffectiveSettings()
+    const mode = detectEffectiveApiMode(settings)
+    const mediaId = Number(payload?.mediaId) || 0
+    const seasonNumber = Number(payload?.seasonNumber) || 0
+    const episodeCount = Number(payload?.episodeCount) || 0
+    const customKeyword = String(payload?.keyword || "").trim()
+
+    let target = {
+      mediaId,
+      seriesId: 0,
+      itemType: seasonNumber > 0 ? "Episode" : "Movie",
+      title: customKeyword,
+      originalTitle: "",
+      year: 0,
+      seasonNumber,
+      episodeNumber: seasonNumber > 0 ? 1 : 0,
+      episodeCount,
+      tmdbId: "",
+      fileName: "",
+      durationSeconds: 0,
+    }
+
+    if (mediaId > 0) {
+      const item = host.ext.media.get(mediaId)
+      if (item) {
+        if (String(item.itemType) === "Series") {
+          target = {
+            mediaId,
+            seriesId: mediaId,
+            itemType: "Episode",
+            title: String(item.title || "").trim(),
+            originalTitle: String(item.originalTitle || "").trim(),
+            year: extractYear(item),
+            seasonNumber: seasonNumber > 0 ? seasonNumber : 1,
+            episodeNumber: 1,
+            episodeCount,
+            tmdbId: String(item.tmdbId || ""),
+            fileName: "",
+            durationSeconds: 0,
+          }
+        } else {
+          const resolved = await resolveTarget(mediaId)
+          if (resolved) target = resolved
+        }
+      }
+    }
+
+    const usedKeyword = customKeyword || target.title || cleanFileNameTitle(target.fileName)
+    if (mode !== "dandan_v2") {
+      return {
+        keyword: usedKeyword,
+        candidates: [],
+        platforms: [],
+        apiMode: mode,
+        serviceUrl: settings.serviceUrl,
+        upstreamFailed: false,
+      }
+    }
+
+    if (!usedKeyword) {
+      return {
+        keyword: "",
+        candidates: [],
+        platforms: [],
+        apiMode: mode,
+        serviceUrl: settings.serviceUrl,
+        upstreamFailed: false,
+      }
+    }
+
+    const { candidates: rawCandidates, hadUpstreamError } = await searchAllV2Candidates(settings, target, {
+      keywordsOverride: customKeyword ? [customKeyword] : undefined,
+      skipMatchFallback: Boolean(customKeyword),
+      includeFallback: true,
+    })
+
+    const rankTarget = customKeyword
+      ? { ...target, title: customKeyword, altTitles: target.title && target.title !== customKeyword ? [target.title] : [] }
+      : target
+    const ranked = rankAnimeCandidates(rawCandidates, rankTarget, {
+      preferredPlatform: settings?.preferredPlatform,
+    })
+
+    const platformMap = new Map()
+    for (const cand of ranked) {
+      const pid = cand.platform || "other"
+      if (!platformMap.has(pid)) {
+        platformMap.set(pid, {
+          id: pid,
+          label: cand.platformLabel || formatPlatformLabel(pid, "zh"),
+          count: 0,
+        })
+      }
+      platformMap.get(pid).count += 1
+    }
+
+    return {
+      keyword: usedKeyword,
+      candidates: ranked.slice(0, 60).map((c) => ({
+        animeId: c.animeId,
+        rawTitle: c.rawTitle,
+        cleanTitle: c.cleanTitle,
+        baseTitle: c.baseTitle,
+        platform: c.platform,
+        platformLabel: c.platformLabel || formatPlatformLabel(c.platform, "zh"),
+        category: c.category,
+        year: c.year,
+        seasonNumber: c.seasonNumber,
+        episodeCount: c.episodeCount,
+        score: c.score,
+        serviceBase: c.serviceBase,
+        episodes: c.episodes,
+      })),
+      platforms: [...platformMap.values()],
+      apiMode: mode,
+      serviceUrl: settings.serviceUrl,
+      upstreamFailed: hadUpstreamError,
+    }
+  },
+
+  async bindSource(payload = {}) {
+    const scopeType = String(payload?.scopeType || "").trim()
+    if (!["movie", "season", "episode"].includes(scopeType)) {
+      throw new Error("invalid scopeType")
+    }
+    const mediaId = Number(payload?.mediaId) || 0
+    const seriesId = Number(payload?.seriesId) || 0
+    const seasonNumber = Number(payload?.seasonNumber) || 0
+    const episodeMediaId = Number(payload?.episodeMediaId) || 0
+    const disable = Boolean(payload?.disable)
+    const rawOffset = Number(payload?.episodeOffset) || 0
+    const episodeOffset = Math.max(-1000, Math.min(1000, Math.trunc(rawOffset)))
+
+    let key = ""
+    let targetHint = null
+    if (scopeType === "movie") {
+      if (!(mediaId > 0)) throw new Error("invalid mediaId")
+      key = movieBindingKey(mediaId)
+      targetHint = await resolveTarget(mediaId)
+    } else if (scopeType === "season") {
+      if (!(seriesId > 0) || !(seasonNumber > 0)) throw new Error("invalid seriesId or seasonNumber")
+      key = seasonBindingKey(seriesId, seasonNumber)
+      const series = host.ext.media.get(seriesId)
+      if (series) {
+        targetHint = {
+          mediaId: seriesId,
+          seriesId,
+          itemType: "Episode",
+          title: String(series.title || "").trim(),
+          originalTitle: String(series.originalTitle || "").trim(),
+          tmdbId: String(series.tmdbId || ""),
+          year: extractYear(series),
+          seasonNumber,
+        }
+      }
+    } else {
+      if (!(episodeMediaId > 0)) throw new Error("invalid episodeMediaId")
+      key = episodeBindingKey(episodeMediaId)
+      targetHint = await resolveTarget(episodeMediaId)
+    }
+
+    const oldRecord = getKvJson(key)
+    const settings = getEffectiveSettings()
+    let record = null
+
+    if (disable) {
+      record = {
+        version: 1,
+        kind: "disabled",
+        scopeType,
+        mediaId: scopeType === "movie" ? mediaId : (seriesId || mediaId),
+        seriesId,
+        seasonNumber,
+        episodeMediaId,
+        episodeOffset: 0,
+        updatedAt: Date.now(),
+      }
+    } else if (scopeType === "episode") {
+      const ep = sanitizeEpisodeForStorage(payload?.episode)
+      if (!ep) throw new Error("invalid episode")
+      const platform = String(payload?.platform || payload?.candidate?.platform || "other").trim().toLowerCase() || "other"
+      record = {
+        version: 1,
+        kind: "episode",
+        scopeType,
+        mediaId: seriesId || episodeMediaId,
+        seriesId,
+        seasonNumber,
+        episodeMediaId,
+        animeId: String(payload?.animeId || payload?.candidate?.animeId || ""),
+        animeTitle: String(payload?.animeTitle || payload?.candidate?.cleanTitle || payload?.candidate?.rawTitle || ""),
+        platform,
+        platformLabel: String(payload?.platformLabel || payload?.candidate?.platformLabel || formatPlatformLabel(platform, "zh")),
+        serviceBase: isHttpUrl(payload?.serviceBase || payload?.candidate?.serviceBase)
+          ? String(payload?.serviceBase || payload?.candidate?.serviceBase).trim()
+          : resolveApiBase(settings.serviceUrl),
+        episode: ep,
+        updatedAt: Date.now(),
+      }
+    } else {
+      const candidate = sanitizeCandidateForStorage(payload?.candidate, resolveApiBase(settings.serviceUrl))
+      if (!candidate) throw new Error("invalid candidate")
+      record = {
+        version: 1,
+        kind: "candidate",
+        scopeType,
+        mediaId: scopeType === "movie" ? mediaId : seriesId,
+        seriesId,
+        seasonNumber,
+        episodeMediaId: 0,
+        episodeOffset: scopeType === "season" ? episodeOffset : 0,
+        serviceUrl: settings.serviceUrl,
+        candidate,
+        updatedAt: Date.now(),
+      }
+    }
+
+    setKvJson(key, record)
+    clearCachesForBinding(oldRecord, targetHint)
+
+    return {
+      ok: true,
+      key,
+      binding: summarizeBinding(record),
+    }
+  },
+
+  async clearBinding(payload = {}) {
+    const scopeType = String(payload?.scopeType || "").trim()
+    if (!["movie", "season", "episode"].includes(scopeType)) {
+      throw new Error("invalid scopeType")
+    }
+    const mediaId = Number(payload?.mediaId) || 0
+    const seriesId = Number(payload?.seriesId) || 0
+    const seasonNumber = Number(payload?.seasonNumber) || 0
+    const episodeMediaId = Number(payload?.episodeMediaId) || 0
+
+    let key = ""
+    let targetHint = null
+    if (scopeType === "movie") {
+      if (!(mediaId > 0)) throw new Error("invalid mediaId")
+      key = movieBindingKey(mediaId)
+      targetHint = await resolveTarget(mediaId)
+    } else if (scopeType === "season") {
+      if (!(seriesId > 0) || !(seasonNumber > 0)) throw new Error("invalid seriesId or seasonNumber")
+      key = seasonBindingKey(seriesId, seasonNumber)
+      const series = host.ext.media.get(seriesId)
+      if (series) {
+        targetHint = {
+          mediaId: seriesId,
+          seriesId,
+          itemType: "Episode",
+          title: String(series.title || "").trim(),
+          originalTitle: String(series.originalTitle || "").trim(),
+          tmdbId: String(series.tmdbId || ""),
+          year: extractYear(series),
+          seasonNumber,
+        }
+      }
+    } else {
+      if (!(episodeMediaId > 0)) throw new Error("invalid episodeMediaId")
+      key = episodeBindingKey(episodeMediaId)
+      targetHint = await resolveTarget(episodeMediaId)
+    }
+
+    const oldRecord = getKvJson(key)
+    deleteKvKey(key)
+    clearCachesForBinding(oldRecord, targetHint)
+
+    return { ok: true, key }
+  },
+
+  async probeSource(payload = {}) {
+    const settings = getEffectiveSettings()
+    const startedAt = Date.now()
+    const candidate = payload?.candidate
+    let episode = sanitizeEpisodeForStorage(payload?.episode)
+    if (!episode && candidate) {
+      const targetType = String(payload?.targetType || "Movie")
+      const episodeNumber = Number(payload?.episodeNumber) || (targetType === "Movie" ? 0 : 1)
+      const episodeOffset = Number(payload?.episodeOffset) || 0
+      episode = pickEpisode(candidate, {
+        itemType: targetType,
+        episodeNumber,
+        episodeOffset,
+      }) || (Array.isArray(candidate.episodes) ? sanitizeEpisodeForStorage(candidate.episodes[0]) : null)
+    }
+    if (!episode) {
+      return {
+        ok: false,
+        count: 0,
+        samples: [],
+        elapsedMs: Date.now() - startedAt,
+        error: "no_episode",
+      }
+    }
+
+    const urls = buildProbeUrls(candidate, episode, settings)
+    let lastError = ""
+    let rateLimited = false
+
+    for (const url of urls) {
+      const budget = remainingBudgetMs(2000)
+      if (budget < 2500) break
+      try {
+        const text = await fetchText(url, settings, Math.min(PROBE_TIMEOUT_MS, budget))
+        const normalized = normalizeCommentsPayload(text)
+        const samples = []
+        const seen = new Set()
+        for (const c of normalized.comments || []) {
+          const msg = String(c?.m || "").trim()
+          if (!msg || seen.has(msg)) continue
+          seen.add(msg)
+          samples.push(msg.length > 48 ? `${msg.slice(0, 48)}…` : msg)
+          if (samples.length >= 3) break
+        }
+        return {
+          ok: true,
+          count: normalized.count ?? 0,
+          samples,
+          episodeTitle: episode.title || "",
+          episodeNumber: episode.episodeNumber || 0,
+          elapsedMs: Date.now() - startedAt,
+        }
+      } catch (err) {
+        const msg = String(err?.message || err)
+        lastError = msg
+        if (/too large|exceed|max.*bytes|limit|8\s*mib|8388608/i.test(msg)) {
+          return {
+            ok: true,
+            oversized: true,
+            count: null,
+            samples: [],
+            episodeTitle: episode.title || "",
+            episodeNumber: episode.episodeNumber || 0,
+            elapsedMs: Date.now() - startedAt,
+          }
+        }
+        if (/\bhttp 429\b/i.test(msg) || Number(err?.status) === 429) {
+          rateLimited = true
+          break
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      rateLimited,
+      count: 0,
+      samples: [],
+      episodeTitle: episode.title || "",
+      episodeNumber: episode.episodeNumber || 0,
+      elapsedMs: Date.now() - startedAt,
+      error: lastError || "fetch_failed",
+    }
+  },
+}
+
 export default {
+  actions,
   serve: {
     async comments(req) {
       const mediaId = Number(req?.query?.mediaId)
@@ -761,17 +1739,29 @@ export default {
         return jsonResponse(EMPTY_RESPONSE_BODY)
       }
 
-      const rawSettings = host.settings.all() || {}
-      const settings = {
-        ...rawSettings,
-        serviceUrl: isHttpUrl(rawSettings.serviceUrl) ? rawSettings.serviceUrl : DEFAULT_SERVICE_URL,
-      }
+      const settings = getEffectiveSettings()
 
       const startedAt = Date.now()
       const target = await resolveTarget(mediaId)
       if (!target || (!target.title && !target.fileName)) {
         logWarn("danmaku target unresolved", { mediaId })
         return jsonResponse(EMPTY_RESPONSE_BODY)
+      }
+
+      const manual = resolveManualBindingForTarget(target)
+      if (manual) {
+        try {
+          return await serveManualBinding(manual, settings, target, startedAt)
+        } catch (err) {
+          logWarn("danmaku manual fetch failed", {
+            mediaId,
+            title: target.title,
+            scopeType: manual.scopeType,
+            error: String(err?.message || err),
+            elapsedMs: Date.now() - startedAt,
+          })
+          return errorResponse(504, err?.message || "danmaku fetch failed")
+        }
       }
 
       const mode = detectEffectiveApiMode(settings)

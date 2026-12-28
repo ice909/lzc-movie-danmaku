@@ -1,8 +1,29 @@
 import fs from "node:fs"
+import module from "node:module"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import vm from "node:vm"
 import * as esbuild from "esbuild"
+
+if (typeof module.registerHooks === "function") {
+  const vueStubUrl = "data:text/javascript," + encodeURIComponent(
+    [
+      "export const defineComponent = (opts) => opts;",
+      "export const h = (type, props, children) => ({ type, props, children });",
+      "export const ref = (value) => ({ value });",
+      "export const reactive = (obj) => obj;",
+      "export const computed = (fn) => ({ get value() { return fn(); } });",
+      "export const watch = () => () => {};",
+      "export const onMounted = () => {};",
+    ].join("\n")
+  )
+  module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "vue") return { url: vueStubUrl, shortCircuit: true }
+      return nextResolve(specifier, context)
+    },
+  })
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, "..")
@@ -55,4 +76,11 @@ if (manifest.runtime?.frontend?.entry) {
   if (typeof register !== "function") {
     throw new Error(`${manifest.runtime.frontend.entry} must export register(ctx)`)
   }
+}
+
+if (manifest.runtime?.frontend?.style) {
+  const styleSrc = path.join(rootDir, "src/style.css")
+  const styleOutfile = path.resolve(rootDir, manifest.runtime.frontend.style)
+  fs.mkdirSync(path.dirname(styleOutfile), { recursive: true })
+  fs.copyFileSync(styleSrc, styleOutfile)
 }

@@ -723,8 +723,7 @@ function createDanmakuBindDialog(ctx) {
         if (searching.value) {
           children.push(
             h("div", { class: "dm-center-state" }, [
-              h(Loading, { width: 24, height: 24 }),
-              h("span", t("dialog.searching"))
+              h(Loading, { width: 24, height: 24 })
             ])
           );
           return h("div", { class: "dm-dialog" }, children);
@@ -927,8 +926,7 @@ function createDanmakuBindDialog(ctx) {
       return () => {
         if (loadingDetail.value) {
           return h("div", { class: "dm-center-state" }, [
-            h(Loading, { width: 24, height: 24 }),
-            h("span", t("dialog.loading"))
+            h(Loading, { width: 24, height: 24 })
           ]);
         }
         if (detailError.value) {

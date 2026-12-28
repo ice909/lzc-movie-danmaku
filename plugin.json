@@ -2,7 +2,7 @@
   "apiVersion": "2.0",
   "id": "danmaku",
   "name": "弹幕",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "minAppVersion": "1.0.8",
   "author": "LazyCat",
   "description": "播放时实时匹配并拉取弹幕，支持 danmu_api、misaka_danmu_server、弹弹play v2、DPlayer、DMKU 及自定义 URL 模板，免入库开箱即用。",
@@ -48,89 +48,12 @@
   "settings": [
     {
       "key": "serviceUrl",
-      "label": "主弹幕服务地址 / URL 模板",
+      "label": "弹幕服务地址",
       "type": "string",
       "default": "https://danmaku.axy.asia/lazycat",
       "required": true,
       "placeholder": "https://danmu.example.com/token",
-      "description": "支持带路径 Token 的服务根地址、DPlayer / DMKU 地址，或含 {title} {tmdbId} {season} {episode} 的自定义 URL 模板"
-    },
-    {
-      "key": "fallbackServiceUrl",
-      "label": "备用弹幕源地址（可选）",
-      "type": "string",
-      "default": "",
-      "placeholder": "主源超时或无结果时自动切换",
-      "description": "可选备用 v2 兼容服务地址，主源请求失败或未命中时自动降级"
-    },
-    {
-      "key": "apiMode",
-      "label": "接口协议类型",
-      "type": "select",
-      "default": "auto",
-      "options": [
-        {
-          "label": "自动识别（推荐）",
-          "value": "auto"
-        },
-        {
-          "label": "弹弹play OpenAPI v2（danmu_api / misaka）",
-          "value": "dandan_v2"
-        },
-        {
-          "label": "DPlayer v3 弹幕库",
-          "value": "dplayer"
-        },
-        {
-          "label": "DMKU (?ac=dm) 接口",
-          "value": "dmku"
-        },
-        {
-          "label": "自定义 URL 模板",
-          "value": "template"
-        }
-      ]
-    },
-    {
-      "key": "apiToken",
-      "label": "API Token（可选）",
-      "type": "password",
-      "secret": true,
-      "default": "",
-      "placeholder": "访问密钥（无则留空）",
-      "description": "发往上游弹幕服务时作为 Authorization Bearer / X-Api-Key 鉴权头"
-    },
-    {
-      "key": "preferredPlatform",
-      "label": "优先弹幕平台",
-      "type": "select",
-      "default": "auto",
-      "options": [
-        {
-          "label": "自动选择（综合评分）",
-          "value": "auto"
-        },
-        {
-          "label": "哔哩哔哩 (Bilibili)",
-          "value": "bilibili"
-        },
-        {
-          "label": "腾讯视频",
-          "value": "tencent"
-        },
-        {
-          "label": "爱奇艺",
-          "value": "iqiyi"
-        },
-        {
-          "label": "优酷",
-          "value": "youku"
-        },
-        {
-          "label": "芒果TV",
-          "value": "mgtv"
-        }
-      ]
+      "description": "默认使用公共弹幕服务，建议在懒猫应用商店安装「LogVar API」后，替换为自己的服务地址以获得更稳定体验。"
     }
   ]
 }

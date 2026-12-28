@@ -710,12 +710,10 @@ test("frontend entry registers complete zh/en translations matching plugin.json 
     assert.equal(typeof value, "string", `en[${key}] must be string`)
     assert.ok(value.trim().length > 0, `en[${key}] must be non-empty`)
   }
-  for (const placeholder of ["{title}", "{tmdbId}", "{season}", "{episode}"]) {
-    assert.ok(
-      registeredBundles.en["settings.serviceUrl.description"].includes(placeholder),
-      `en serviceUrl description must preserve ${placeholder}`
-    )
-  }
+  assert.equal(manifest.settings?.length, 1)
+  assert.equal(manifest.settings?.[0]?.key, "serviceUrl")
+  assert.ok(registeredBundles.zh["settings.serviceUrl.description"].includes("LogVar API"))
+  assert.ok(registeredBundles.en["settings.serviceUrl.description"].includes("LogVar API"))
   assert.equal(registeredBundles.en["uninstall.dataDescription"], manifest.uninstall.dataDescription.en)
 
   // Backward-compatible with hosts without registerTranslations

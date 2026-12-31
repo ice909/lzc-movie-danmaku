@@ -984,6 +984,7 @@ test("frontend entry registers complete zh/en translations and exposes danmaku m
   }
   assert.equal(manifest.settings?.length, 1)
   assert.equal(manifest.settings?.[0]?.key, "serviceUrl")
+  assert.equal(manifest.settings?.[0]?.default, "https://dm.syemby.com/shunyingdm")
   assert.ok(registeredBundles.zh["settings.serviceUrl.description"].includes("LogVar API"))
   assert.ok(registeredBundles.en["settings.serviceUrl.description"].includes("LogVar API"))
 

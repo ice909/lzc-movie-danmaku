@@ -11,5 +11,5 @@
 ```bash
 npm run build   # 校验 plugin.json 并构建 dist/backend.js、dist/frontend.mjs 与 dist/style.css
 npm test        # 构建并运行单元测试
-npm run pack    # 打包 danmaku-2.1.0.zip
+npm run pack    # 打包 danmaku-2.1.1.zip
 ```

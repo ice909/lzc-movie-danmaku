@@ -2,7 +2,7 @@
   "apiVersion": "2.0",
   "id": "danmaku",
   "name": "弹幕",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "minAppVersion": "1.0.8",
   "author": "LazyCat",
   "description": "播放时实时匹配并拉取弹幕，支持手动指定影片/剧集弹幕平台源、试拉检测、集数偏移与单集覆盖；未手动指定时默认自动匹配，免入库开箱即用。",
@@ -51,7 +51,7 @@
       "key": "serviceUrl",
       "label": "弹幕服务地址",
       "type": "string",
-      "default": "https://danmaku.axy.asia/lazycat",
+      "default": "https://dm.syemby.com/shunyingdm",
       "required": true,
       "placeholder": "https://danmu.example.com/token",
       "description": "默认使用公共弹幕服务，建议在懒猫应用商店安装「LogVar API」后，替换为自己的服务地址以获得更稳定体验。"

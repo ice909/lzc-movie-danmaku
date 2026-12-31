@@ -19,7 +19,7 @@ import {
   resolveApiBase,
 } from "./match.mjs"
 
-const DEFAULT_SERVICE_URL = "https://danmaku.axy.asia/lazycat"
+const DEFAULT_SERVICE_URL = "https://dm.syemby.com/shunyingdm"
 const EMPTY_RESPONSE_BODY = JSON.stringify({ count: 0, comments: [] })
 const MANUAL_BINDING_PREFIX = "dm:bind:"
 const SEARCH_CACHE_TTL_SEC = 6 * 60 * 60

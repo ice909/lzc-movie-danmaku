@@ -528,7 +528,7 @@ function normalizeCommentsPayload(rawText) {
 }
 
 // src/backend.mjs
-var DEFAULT_SERVICE_URL = "https://danmaku.axy.asia/lazycat";
+var DEFAULT_SERVICE_URL = "https://dm.syemby.com/shunyingdm";
 var EMPTY_RESPONSE_BODY = JSON.stringify({ count: 0, comments: [] });
 var MANUAL_BINDING_PREFIX = "dm:bind:";
 var SEARCH_CACHE_TTL_SEC = 6 * 60 * 60;
